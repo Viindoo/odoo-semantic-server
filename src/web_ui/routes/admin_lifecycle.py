@@ -38,6 +38,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
 from starlette.requests import Request
 
+from src import clone_ops
 from src.constants import (
     WEBUI_LIFECYCLE_AUDIT_TIMEOUT_SECONDS,
     WEBUI_LIFECYCLE_AUDIT_TTL_SECONDS,
@@ -95,7 +96,7 @@ def _checked_version(version: str) -> str:
 
 def _repo_view(repo: dict) -> dict:
     local_path = repo.get("local_path") or ""
-    on_disk = bool(local_path) and Path(local_path).is_dir()
+    on_disk = clone_ops.has_checkout(local_path)
     head = repo.get("head_sha")
     presence = repo.get("presence_head_sha")
     return {

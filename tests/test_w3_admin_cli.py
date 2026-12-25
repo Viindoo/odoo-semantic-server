@@ -474,6 +474,8 @@ class TestAuditCoverageRegression:
         ("DELETE", "/api/repos/repos/{repo_id}",                 "repo.delete"),
         ("PATCH",  "/api/repos/repos/{repo_id}",                 "repo.update"),
         ("POST",   "/api/repos/repos",                           "repo.create"),
+        ("POST",   "/api/repos/profiles/{profile_id}/repos",     "repo.create"),
+        ("POST",   "/api/repos/profiles/{profile_id}/index",     "operations.index_profile"),
         ("POST",   "/api/repos/profiles",                        "profile.create"),
         ("PATCH",  "/api/repos/profiles/{profile_id}",           "profile.update"),
         ("DELETE", "/api/repos/profiles/{profile_id}",           "profile.delete"),

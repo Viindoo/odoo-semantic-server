@@ -749,6 +749,8 @@ class TestUnauthenticatedW2:
         ("GET", "/api/repos/profiles"),
         ("POST", "/api/repos/repos"),
         ("POST", "/api/repos/repos/1/index"),
+        ("POST", "/api/repos/profiles/1/repos"),
+        ("POST", "/api/repos/profiles/1/index"),
         ("PATCH", "/api/repos/repos/1"),
         ("DELETE", "/api/repos/repos/1"),
         ("GET", "/api/account/tenants"),

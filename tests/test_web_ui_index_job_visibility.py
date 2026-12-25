@@ -318,7 +318,7 @@ async def test_a_tenant_member_gets_no_job_history(world, pg):
 
 @pytest.mark.asyncio
 async def test_admins_read_the_job_log_tail_and_a_member_does_not(world, pg):
-    from src.web_ui.helpers.job_logs import job_log_path
+    from src.job_logs import job_log_path
 
     pid = _profile("ix_log", tenant_id=world["t1"])
     rid = _repo(pid, "logged")
@@ -347,7 +347,7 @@ async def test_admins_read_the_job_log_tail_and_a_member_does_not(world, pg):
 
 def test_a_spawned_job_logs_privately_in_the_job_log_dir_and_runs_verbose(pg, tmp_path,
                                                                            monkeypatch):
-    from src.web_ui.helpers.job_logs import job_log_path
+    from src.job_logs import job_log_path
     from src.web_ui.helpers.subprocess_runner import spawn_indexer_subcommand
 
     monkeypatch.setenv("INDEXER_JOB_LOG_DIR", str(tmp_path / "logs"))

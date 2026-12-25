@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from src.web_ui.helpers import job_logs
+from src import job_logs
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WEBUI_UNIT = REPO_ROOT / "docs" / "deploy" / "odoo-semantic-webui.service"

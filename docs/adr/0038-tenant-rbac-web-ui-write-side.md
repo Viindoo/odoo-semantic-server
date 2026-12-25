@@ -183,11 +183,15 @@ def tenant_write_allowed(scope, tenant_id: int | None) -> bool:
 The following routes are opened for authenticated non-admin users with tenant membership,
 using `tenant_write_allowed` for scope check:
 - `POST /api/repos/repos` — add repo to a tenant-owned profile
+- `POST /api/repos/profiles/{id}/repos` - add up to 50 repos to a tenant-owned profile
+  (no clone is started: ADR-0008 D6)
 - `POST /api/repos/repos/{id}/index` — trigger index for a repo in scope
+- `POST /api/repos/profiles/{id}/index` - trigger index for a profile in scope
 - `PATCH /api/repos/repos/{id}` — update repo metadata in scope
 - `DELETE /api/repos/repos/{id}` — delete repo in scope
 
-New repo inherits `tenant_id` from its profile (set at insert time).
+New repo inherits `tenant_id` from its profile (set at insert time). What URL a member may
+register or edit, and one repository per clone directory: ADR-0008 D8, D9.
 
 The following remain admin-only (UNCHANGED from W0/W1):
 - All profile CRUD (`POST/PATCH/DELETE /api/repos/profiles*`)
@@ -208,7 +212,7 @@ New route `GET /api/account/tenants` returns `[{tenant_id, name, role}]` for the
 current session user. Admin: all tenants with `role='admin'`. Non-admin: membership
 rows joined with tenant names. Used by the self-service portal to show org context.
 
-### D13 — Non-admin SSH key is always server-resolved (`add_repo` and `update_repo`)
+### D13 - Non-admin SSH key is always server-resolved (`add_repo`, `add_repos` and `update_repo`)
 
 A non-admin managing an SSH (`git@…`) repo via the portal does **not** choose a key.
 The deployment uses a single shared admin-managed **access key**
@@ -223,6 +227,11 @@ On `POST /api/repos/repos` (`add_repo`) from a non-admin:
   ordered by id) and only the server-side cloner ever decrypts the private key;
 - if no access key is configured, the request returns HTTP 400 with a message asking
   the user to contact an admin.
+
+`POST /api/repos/profiles/{id}/repos` (`add_repos`) applies the same rule to every SSH
+row of the batch; a row with no usable key is reported as `invalid` while the other rows
+are added. An admin-supplied `ssh_key_id` that does not exist refuses the whole request
+(HTTP 400) on both endpoints.
 
 The **same rule applies to `PATCH /api/repos/repos/{id}` (`update_repo`)**, which D10
 opened to non-admin tenant members. A non-admin's client-supplied `ssh_key_id` **and**

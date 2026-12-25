@@ -33,8 +33,8 @@ Action taxonomy — see ADR-0021 for full list:
   ssh_key.*      Create, import, delete
   oauth.*        login.google, login.github
   totp.*         Setup, verify, disable
-  operations.*   Backup, restore, apply_preset, index_repo, index_core, seed_patterns,
-                 reset_embed, index_all
+  operations.*   Backup, restore, apply_preset, index_repo, index_profile, index_core,
+                 seed_patterns, reset_embed, index_all
   jobs.*         reset
   fernet.*       Rotate
   feedback.*     submit

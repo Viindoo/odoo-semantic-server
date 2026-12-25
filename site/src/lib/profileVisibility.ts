@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 /**
- * Profile visibility helpers for the admin repos page (flat list + tree view).
+ * Profile visibility helpers for the admin Profiles & Repositories page.
  *
  * The server enforces the rule (RepoStore.check_child_visibility): a profile is
  * never more visible than its parent. These helpers only DISPLAY it, so an admin

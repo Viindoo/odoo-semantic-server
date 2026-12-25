@@ -26,8 +26,9 @@ from urllib.parse import urlparse
 
 import psycopg2
 
-from src import config
+from src import clone_ops, config
 from src.db.exceptions import (
+    CloneDirConflictError,
     ProfileInputError,
     ProfileTenantRequiredError,
     ProfileVisibilityError,
@@ -144,13 +145,17 @@ def _cmd_add_repo(args, conn) -> int:
         print(f"✗ Profile '{args.profile}' not found. Run add-profile first.", file=sys.stderr)
         return 2
     # local_path is always server-derived (WI-G: user input removed)
-    local_path = str(default_clone_dir(args.profile, args.url))
-    rid = repo_store().add_repo(
-        profile_id=profiles[0]["id"],
-        url=args.url,
-        branch=args.branch,
-        local_path=local_path,
-    )
+    try:
+        local_path = str(default_clone_dir(args.profile, args.url))
+        rid = repo_store().add_repo(
+            profile_id=profiles[0]["id"],
+            url=args.url,
+            branch=args.branch,
+            local_path=local_path,
+        )
+    except ValueError as e:  # no clone directory in the url, or one already used
+        print(f"✗ {e}", file=sys.stderr)
+        return 2
     print(f"✓ Repo (id={rid}) {args.url}@{args.branch} → {local_path}")
     return 0
 
@@ -509,7 +514,9 @@ def _short_circuit_file_url(repo_id: int, url: str) -> bool:
 
 
 def _cmd_clone_profile(args, conn) -> int:  # noqa: ARG001 (conn unused but required by dispatch)
-    """Clone all pending/manual/error repos for a profile.
+    """Clone the profile's repos that have no checkout and that OSM may clone
+    (``clone_ops.checkout_state`` = 'missing'): never one whose directory is
+    there or one registered by path.
 
     Short-circuits file:// URLs that point to existing local directories by
     marking them 'cloned' directly (no subprocess).  All other URLs are cloned
@@ -531,9 +538,12 @@ def _cmd_clone_profile(args, conn) -> int:  # noqa: ARG001 (conn unused but requ
         print(f"✗ No repos found for profile '{profile_name}'.", file=sys.stderr)
         return 2
 
-    # 2. Filter to actionable clone statuses
-    pending_statuses = {"manual", "pending", "error"}
-    repos = [r for r in all_repos if r.get("clone_status", "manual") in pending_statuses]
+    # 2. Only the repos missing a checkout OSM may make
+    repos = [
+        r for r in all_repos
+        if clone_ops.checkout_state(r.get("local_path"), r.get("clone_status"))
+        == clone_ops.CHECKOUT_MISSING
+    ]
 
     # 3. Assign ssh_key_id when requested and not already set
     if ssh_key_id_arg is not None:
@@ -551,7 +561,7 @@ def _cmd_clone_profile(args, conn) -> int:  # noqa: ARG001 (conn unused but requ
 
     total = len(repos)
     if total == 0:
-        print(f"✓ Nothing to clone for '{profile_name}' (all repos already cloned).")
+        print(f"✓ Nothing to clone for '{profile_name}' (no checkout for OSM to make).")
         return 0
 
     cloned = 0
@@ -650,6 +660,9 @@ def _cmd_apply_preset_write(
                 branch=r["branch"],
                 local_path=r["local_path"],
             )
+        except CloneDirConflictError as e:
+            print(f"✗ Repo {r['url']}@{r['branch']}: {e}", file=sys.stderr)
+            return 2
         except psycopg2.errors.UniqueViolation:
             print(
                 f"✗ Repo {r['url']}@{r['branch']} already registered under another profile.",

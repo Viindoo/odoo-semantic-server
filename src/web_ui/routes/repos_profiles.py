@@ -46,6 +46,12 @@ async def list_profiles(request: Request):
     null (``helpers.index_runs``; ``covers_repo`` false when the repo was added
     after that run read its repository list). Dead jobs are swept first, so a
     job whose process is gone never shows as running.
+
+    ``checkout`` is found on disk and in the git locks, never stored
+    (``helpers.index_runs.checkout_states``): ``present``; ``missing`` (the next
+    index run or clone-all clones it); ``unavailable`` (none, and OSM does not
+    clone it by itself); ``cloning``. ``clone_status`` only tells how the last
+    clone ended. Every viewer gets ``checkout``; it names no path.
     """
     from src.web_ui.routes import repos as repos_module
 
@@ -56,7 +62,7 @@ async def list_profiles(request: Request):
     all_job_status = None
     try:
         from src.db.pg import job_store, repo_store
-        from src.web_ui.helpers.index_runs import current_profile_runs
+        from src.web_ui.helpers.index_runs import checkout_states, current_profile_runs
 
         all_repos: list[dict] = []
         for p in repo_store().list_profiles():
@@ -71,9 +77,9 @@ async def list_profiles(request: Request):
                 "tenant_id": profile_tenant_id,
                 "repos": repos,
             })
-        runs, created = current_profile_runs(
+        runs, created, busy = current_profile_runs(
             [p["name"] for p in profiles], [r["id"] for r in all_repos],
-            found="when the Web UI listed repositories",
+            found="when the Web UI listed repositories", git_repos=all_repos,
         )
         for p in profiles:
             run = runs.get(p["name"])
@@ -82,6 +88,10 @@ async def list_profiles(request: Request):
                     run.as_json(covers_repo=run.covers(created.get(repo["id"])))
                     if run is not None else None
                 )
+        # Before redaction: the states are read from local_path.
+        states = checkout_states(all_repos, busy)
+        for repo in all_repos:
+            repo["checkout"] = states[repo["id"]]
         repos_module._attach_lifecycle(all_repos)
         repos_module._redact_repo_rows(all_repos, is_admin=is_admin)
 

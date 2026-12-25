@@ -111,8 +111,8 @@ done
 Expected: no line. Fix every listed repo BEFORE step 1, one of:
 - still wanted: clone it again, `sudo osm-fernet-run $PY -m src.cloner --repo-id <id>` (clones
   into the default clone dir and writes `local_path`; works whatever `clone_status` says, while the
-  Web UI "clone all" (`POST /profiles/{id}/clone-all`) only picks repos in `manual` / `pending` /
-  `error` and skips one still marked `cloned`);
+  Web UI "clone all" (`POST /profiles/{id}/clone-all`) only picks repos whose `checkout` is
+  `missing` and skips an `unavailable` one, e.g. a vanished checkout still marked `cloned`);
 - no longer wanted: delete the repo registration in the Web UI (the delete reconciles its
   modules through the ledger).
 

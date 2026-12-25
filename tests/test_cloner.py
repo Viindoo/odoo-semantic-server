@@ -10,6 +10,7 @@ The six tests cover:
     5. SSH URL with key → decrypt called + clone_repo receives private_key_pem, exit 0
     6. Status transition order: pending then cloned (no other transitions)
 """
+import subprocess
 from unittest.mock import MagicMock, patch
 
 from src.cloner.__main__ import main
@@ -66,6 +67,16 @@ def _make_repo_store(**kwargs):
         else:
             getattr(store, attr).return_value = val
     return store
+
+
+def _existing_clone(path):
+    """A checkout as a finished clone leaves it: a commit and its files."""
+    path.mkdir(parents=True)
+    git = ["git", "-C", str(path), "-c", "user.email=dev@example.com", "-c", "user.name=Dev"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    (path / "__manifest__.py").write_text("{}\n")
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "init"], check=True)
 
 
 def _make_auth_store(**kwargs):
@@ -360,7 +371,7 @@ def test_main_refreshes_when_target_already_cloned(tmp_path):
     """If target_dir already contains a .git, the job refreshes (fetch + reset)
     instead of calling clone_repo (which would FileExistsError on a non-empty dir)."""
     cloned = tmp_path / "cloned"
-    (cloned / ".git").mkdir(parents=True)  # simulate an existing clone
+    _existing_clone(cloned)
 
     repo_s = _make_repo_store(get_repo_by_id=dict(_HTTPS_REPO))
 

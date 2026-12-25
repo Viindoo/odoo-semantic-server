@@ -6,7 +6,7 @@ Mounted by ``repos.py`` under the shared ``/api/repos`` prefix via
 ``include_router`` — path strings stay byte-identical to the pre-split routes.
 
 ``clone_all_pending`` spawns the cloner through
-``helpers.subprocess_runner.spawn_cloner`` (shared with ``repos_crud.add_repo``).
+``helpers.subprocess_runner.spawn_cloner`` (shared with ``repos_crud``).
 """
 import logging
 
@@ -35,7 +35,9 @@ router = APIRouter()
 async def clone_all_pending(
     profile_id: int, request: Request, _user_id: int = Depends(require_admin)
 ):
-    """Bulk-clone all pending/manual/error repos for a profile.
+    """Bulk-clone the profile's repos that have no checkout and that OSM may
+    clone (``checkout`` = 'missing' in the listing): never one whose directory
+    is there, one registered by path, or one being cloned now.
 
     file:// URLs pointing to existing local directories are short-circuited
     (marked 'cloned' inline without spawning a subprocess). All other repos
@@ -47,6 +49,8 @@ async def clone_all_pending(
     from pathlib import Path
     from urllib.parse import urlparse
 
+    from src.clone_ops import CHECKOUT_MISSING
+    from src.web_ui.helpers.index_runs import checkout_states
     from src.web_ui.helpers.subprocess_runner import spawn_cloner
 
     # F22: distinguish 404 (profile does not exist) from 200 (profile exists,
@@ -58,12 +62,9 @@ async def clone_all_pending(
         if profile is None:
             raise HTTPException(status_code=404, detail="Profile not found")
 
-        pending_statuses = {"manual", "pending", "error"}
-
         all_repos = repo_store().get_repos_for_profile_by_id(profile_id)
-        repos = [
-            r for r in all_repos if r.get("clone_status", "manual") in pending_statuses
-        ]
+        states = checkout_states(all_repos)
+        repos = [r for r in all_repos if states[r["id"]] == CHECKOUT_MISSING]
 
         if not repos:
             return JSONResponse(_json_safe({
@@ -136,8 +137,9 @@ async def clone_status(request: Request, repo_id: int):
     ``lifecycle_attention[_at]``, ``lifecycle_counts``); the attention text is
     redacted for non-admin by the shared ``repos._redact_repo_rows``.
 
-    ``log`` (admin only, null for anyone else): the last clone's log,
-    ``{"path", "tail", "truncated"}`` (``helpers.job_logs``; ``tail`` null when
+    ``log`` (admin only, null for anyone else): the log of the latest clone or
+    fetch, whoever made it,
+    ``{"path", "tail", "truncated"}`` (``src.job_logs``; ``tail`` null when
     there is no log file). Like ``clone_error_msg`` it carries git/SSH output
     and server paths.
     """
@@ -162,7 +164,7 @@ async def clone_status(request: Request, repo_id: int):
     )[0]
     log = None
     if is_admin:
-        from src.web_ui.helpers.job_logs import read_clone_log_tail
+        from src.job_logs import read_clone_log_tail
 
         log = read_clone_log_tail(repo["id"])
     return JSONResponse(_json_safe({
@@ -185,6 +187,143 @@ class IndexRepoBody(BaseModel):
     max_workers: str = "1"
 
 
+def _max_workers_or_refusal(value: str) -> int | JSONResponse:
+    """``max_workers`` as an int in [1, 8], or the 422 answer for anything else."""
+    try:
+        max_workers = int(value)
+    except (ValueError, TypeError):
+        return JSONResponse(
+            _json_safe(
+                {
+                    "error": f"Invalid max_workers value '{value}': "
+                    "must be an integer between 1 and 8."
+                }
+            ),
+            status_code=422,
+        )
+    if not (1 <= max_workers <= 8):
+        return JSONResponse(
+            _json_safe(
+                {"error": f"max_workers must be between 1 and 8 (got {max_workers})."}
+            ),
+            status_code=422,
+        )
+    return max_workers
+
+
+def _git_operation_refusal(repos: list[dict]) -> JSONResponse | None:
+    """409 while a clone or fetch of one of *repos* is running: a run started
+    now would skip that repo and still end as done."""
+    from src.web_ui.helpers.index_runs import repo_in_git_operation
+
+    repo = repo_in_git_operation(repos)
+    if repo is None:
+        return None
+    return JSONResponse(
+        _json_safe({
+            "error": (
+                f"Repository {repo['url']} (branch {repo['branch']}) is being cloned "
+                "or updated. Start indexing when that finishes."
+            ),
+            "job_id": None,
+        }),
+        status_code=409,
+    )
+
+
+def _start_profile_index(
+    request: Request,
+    body: IndexRepoBody,
+    *,
+    max_workers: int,
+    profile_name: str,
+    repo_ids: list[int],
+    whole_profile: bool,
+) -> JSONResponse:
+    """Start the ``index-repo --profile`` job of *profile_name*, or answer for
+    the run already indexing it. The one path of both index endpoints.
+
+    *repo_ids* are the repositories the request is about: the one clicked, or
+    every repository of the profile (*whole_profile*). A run in progress
+    answers 200 ``already_running`` when it covers all of them, else 409.
+    Without a run, 409 while a git operation holds a repository of the profile.
+    """
+    from src.db.pg import repo_store
+    from src.web_ui.helpers.index_runs import ALL_PROFILES_LABEL, current_profile_runs
+    from src.web_ui.helpers.subprocess_runner import spawn_indexer_subcommand
+
+    runs, created, _busy = current_profile_runs(
+        [profile_name], repo_ids,
+        found=f"when a {'profile' if whole_profile else 'repository'} index was requested",
+    )
+    run = runs.get(profile_name)
+    if run is not None:
+        is_admin, _scope = resolve_read_scope(request)
+        show_job = is_admin or run.job_label != ALL_PROFILES_LABEL
+        what = run.describe(show_job=show_job)
+        if all(run.covers(created.get(repo_id)) for repo_id in repo_ids):
+            included = (
+                "all its repositories are included"
+                if whole_profile else "this repository is included"
+            )
+            return JSONResponse(_json_safe({
+                "ok": True,
+                "already_running": True,
+                "job_id": run.job_id if show_job else None,
+                "message": (
+                    f"Profile {profile_name} is already being indexed by {what}; "
+                    f"{included}."
+                ),
+            }))
+        added = "one of its repositories" if whole_profile else "this repository"
+        missed = "all its repositories" if whole_profile else "this repository"
+        why = (
+            f"which started before {added} was added"
+            if run.repos_listed_by is not None
+            else f"and its start time cannot be read, so it may not include {missed}"
+        )
+        return JSONResponse(
+            _json_safe({
+                "error": (
+                    f"Profile {profile_name} is being indexed by {what}, {why}. "
+                    "Index again when it finishes."
+                ),
+                "job_id": run.job_id if show_job else None,
+            }),
+            status_code=409,
+        )
+
+    # Only without a run: a run's own pre-scan fetch holds these locks.
+    refusal = _git_operation_refusal(repo_store().get_repos_for_profile(profile_name))
+    if refusal is not None:
+        return refusal
+
+    argv = ["index-repo", "--profile", profile_name]
+    if body.no_embed:
+        argv += ["--no-embed"]
+    if body.full:
+        argv += ["--full"]
+    if body.gc:
+        # Deprecated no-op (ADR-0056): retirement runs on every index run.
+        # The site no longer sends it; accepted for older clients and
+        # forwarded so the job log carries the CLI's deprecation line.
+        _logger.warning(
+            "POST %s: 'gc' is deprecated and has no effect "
+            "(ADR-0056: cleanup runs on every index run)", request.url.path,
+        )
+        argv += ["--gc"]
+    if max_workers != 1:
+        argv += ["--max-workers", str(max_workers)]
+
+    job_id = spawn_indexer_subcommand(argv, job_label=profile_name)
+    return JSONResponse(_json_safe({
+        "ok": True,
+        "job_id": job_id,
+        "message": f"Job #{job_id} started: indexing every repository of profile "
+                   f"{profile_name}.",
+    }))
+
+
 @router.post("/repos/{repo_id}/index")
 @audit_action("operations.index_repo", target_param="repo_id")
 async def index_repo(
@@ -205,6 +344,9 @@ async def index_repo(
     * it does not (the repo was added after the run started, or the run's
       start cannot be read) -> 409 naming the run: index again when it ends.
 
+    Without a run, 409 while a clone or fetch of a repository of the profile is
+    running.
+
     ``job_id`` is null for a run started outside the Web UI, and for a
     non-admin when the run is an ``all`` job (admin-only).
 
@@ -212,31 +354,12 @@ async def index_repo(
     Non-admin may only trigger index for repos in their tenant (shared/null is admin-only).
     """
     # Validate max_workers before acquiring a DB connection
-    try:
-        max_workers_int = int(body.max_workers)
-    except (ValueError, TypeError):
-        return JSONResponse(
-            _json_safe(
-                {
-                    "error": f"Invalid max_workers value '{body.max_workers}': "
-                    "must be an integer between 1 and 8."
-                }
-            ),
-            status_code=422,
-        )
-
-    if not (1 <= max_workers_int <= 8):
-        return JSONResponse(
-            _json_safe(
-                {"error": f"max_workers must be between 1 and 8 (got {max_workers_int})."}
-            ),
-            status_code=422,
-        )
+    max_workers = _max_workers_or_refusal(body.max_workers)
+    if isinstance(max_workers, JSONResponse):
+        return max_workers
 
     try:
         from src.db.pg import repo_store
-        from src.web_ui.helpers.index_runs import ALL_PROFILES_LABEL, current_profile_runs
-        from src.web_ui.helpers.subprocess_runner import spawn_indexer_subcommand
 
         repos = repo_store().list_repos()
         repo = next((r for r in repos if r["id"] == repo_id), None)
@@ -257,68 +380,71 @@ async def index_repo(
                 detail="Write access denied: outside your tenant scope",
             )
 
-        runs, created = current_profile_runs(
-            [profile_name], [repo_id], found="when a repository index was requested",
+        return _start_profile_index(
+            request, body, max_workers=max_workers, profile_name=profile_name,
+            repo_ids=[repo_id], whole_profile=False,
         )
-        run = runs.get(profile_name)
-        if run is not None:
-            is_admin, _scope = resolve_read_scope(request)
-            show_job = is_admin or run.job_label != ALL_PROFILES_LABEL
-            what = run.describe(show_job=show_job)
-            if run.covers(created.get(repo_id)):
-                return JSONResponse(_json_safe({
-                    "ok": True,
-                    "already_running": True,
-                    "job_id": run.job_id if show_job else None,
-                    "message": (
-                        f"Profile {profile_name} is already being indexed by {what}; "
-                        "this repository is included."
-                    ),
-                }))
-            why = (
-                "which started before this repository was added"
-                if run.repos_listed_by is not None
-                else "and its start time cannot be read, so it may not include this repository"
-            )
-            return JSONResponse(
-                _json_safe({
-                    "error": (
-                        f"Profile {profile_name} is being indexed by {what}, {why}. "
-                        "Index again when it finishes."
-                    ),
-                    "job_id": run.job_id if show_job else None,
-                }),
-                status_code=409,
-            )
-
-        argv = ["index-repo", "--profile", profile_name]
-        if body.no_embed:
-            argv += ["--no-embed"]
-        if body.full:
-            argv += ["--full"]
-        if body.gc:
-            # Deprecated no-op (ADR-0056): retirement runs on every index run.
-            # The site no longer sends it; accepted for older clients and
-            # forwarded so the job log carries the CLI's deprecation line.
-            _logger.warning(
-                "POST /repos/%s/index: 'gc' is deprecated and has no effect "
-                "(ADR-0056: cleanup runs on every index run)", repo_id,
-            )
-            argv += ["--gc"]
-        if max_workers_int != 1:
-            argv += ["--max-workers", str(max_workers_int)]
-
-        job_id = spawn_indexer_subcommand(argv, job_label=profile_name)
-        return JSONResponse(_json_safe({
-            "ok": True,
-            "job_id": job_id,
-            "message": f"Job #{job_id} started: indexing every repository of profile "
-                       f"{profile_name}.",
-        }))
     except HTTPException:
         raise  # W2: re-raise 403 scope denials before generic catch
     except Exception as e:
         _logger.warning("Index trigger for repo %s failed: %s", repo_id, e)
+        return JSONResponse(_json_safe({"ok": False, "error": str(e)}), status_code=500)
+
+
+@router.post("/profiles/{profile_id}/index")
+@audit_action("operations.index_profile", target_param="profile_id")
+async def index_profile(
+    request: Request,
+    profile_id: int,
+    body: IndexRepoBody,
+    _user_id: int = Depends(require_authenticated),
+):
+    """Index a profile without naming one of its repositories.
+
+    Body, answers and the already-running rules are those of ``index_repo``;
+    here a run in progress must cover every repository of the profile to count
+    as ``already_running``, else 409.
+
+    404 unknown profile, 403 outside the write scope (the profile's tenant;
+    shared/null is admin-only), 400 a profile with no repositories of its own,
+    409 while a clone or fetch of one of them is running.
+    """
+    max_workers = _max_workers_or_refusal(body.max_workers)
+    if isinstance(max_workers, JSONResponse):
+        return max_workers
+
+    try:
+        from src.db.pg import repo_store
+
+        profile = repo_store().get_profile_by_id(profile_id)
+        if profile is None:
+            return JSONResponse(_json_safe({"error": "Profile not found."}), status_code=404)
+
+        scope = resolve_tenant_scope_web(request)
+        if not tenant_write_allowed(scope, profile.get("tenant_id")):
+            raise HTTPException(
+                status_code=403,
+                detail="Write access denied: outside your tenant scope",
+            )
+
+        repos = repo_store().get_repos_for_profile_by_id(profile_id)
+        if not repos:
+            return JSONResponse(
+                _json_safe({
+                    "error": f"Profile {profile['name']} has no repositories to index. "
+                             "Add a repository first.",
+                }),
+                status_code=400,
+            )
+
+        return _start_profile_index(
+            request, body, max_workers=max_workers, profile_name=profile["name"],
+            repo_ids=[r["id"] for r in repos], whole_profile=True,
+        )
+    except HTTPException:
+        raise  # re-raise 403 scope denials before generic catch
+    except Exception as e:
+        _logger.warning("Index trigger for profile %s failed: %s", profile_id, e)
         return JSONResponse(_json_safe({"ok": False, "error": str(e)}), status_code=500)
 
 
@@ -331,7 +457,10 @@ async def reset_embed(
 
     The run passes ``--no-embed-reuse``: the button promises to re-embed the
     repo's chunks, which the vector reuse of a full re-index (ADR-0007 W14
-    note 3) would otherwise skip for every unchanged chunk text."""
+    note 3) would otherwise skip for every unchanged chunk text.
+
+    409, head_sha untouched, while the profile is being indexed or a clone or
+    fetch of one of its repositories is running."""
     try:
         from src.db.pg import get_pool, repo_store
         from src.indexer.pipeline import indexer_is_running
@@ -355,6 +484,9 @@ async def reset_embed(
                 }),
                 status_code=409,
             )
+        refusal = _git_operation_refusal(repo_store().get_repos_for_profile(profile_name))
+        if refusal is not None:
+            return refusal
 
         # Wipe head_sha → forces full re-scan
         repo_store().reset_repo_head_sha(repo_id)
@@ -388,7 +520,11 @@ class IndexAllBody(BaseModel):
 async def index_all(
     request: Request, body: IndexAllBody, _user_id: int = Depends(require_admin)
 ):
-    """Trigger bulk index-repo --all for every registered profile."""
+    """Trigger bulk index-repo --all for every registered profile.
+
+    409 while a profile is being indexed, or a clone or fetch of any repository
+    is running.
+    """
     # Validate max_workers in [1, 8]
     try:
         max_workers_int = int(body.max_workers)
@@ -448,6 +584,9 @@ async def index_all(
                 ),
                 status_code=409,
             )
+        refusal = _git_operation_refusal(repo_store().list_repos())
+        if refusal is not None:
+            return refusal
 
         argv = ["index-repo", "--all"]
         if body.no_embed:

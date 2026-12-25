@@ -23,20 +23,28 @@ remotes in ``tmp_path``, the ``repos`` writes recorded by a fake store):
   exit 3 (``OnFailure=`` mails the admins), while the other repos are indexed;
 * ``--no-fetch`` stays offline (no clone attempt); a ``cloned`` row whose
   directory vanished is reported, not silently re-cloned; a clone another
-  worker is running right now is skipped quietly.
+  worker is running right now is skipped quietly;
+* whether a row has a checkout, and whether OSM makes one, is read from the
+  disk (``clone_ops.checkout_state``): a path in the clones folder is OSM's
+  whatever the profile is called now or however the URL was edited, and what a
+  killed clone left there is not a checkout.
 """
 from __future__ import annotations
 
 import contextlib
 import logging
+import os
+import signal
 import subprocess
+import sys
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 
-from src import clone_ops
+from src import clone_ops, job_logs
 from src.git_utils import default_clone_dir
 from src.indexer import pipeline as pipeline_mod
 from src.indexer.pipeline_repo import RepoCheckoutUnavailable, _ensure_repo_checkout
@@ -403,3 +411,258 @@ def test_the_cli_exits_3_and_names_the_unavailable_repo(capsys):
     assert _lifecycle_exit_code(lifecycle) == EXIT_LIFECYCLE_ATTENTION
     err = capsys.readouterr().err
     assert "unavailable_repos: repo id=388 (themes.git)" in err
+
+
+def test_a_url_naming_no_clone_directory_is_recorded_as_an_error_not_cloned(env):
+    """A row stored before the URL rule (or by hand) with such a url."""
+    repos, locks = env
+    repo = {"id": 7, "url": "https://example.invalid/org/..", "branch": BRANCH,
+            "ssh_key_id": None}
+
+    outcome = clone_ops.ensure_checkout(
+        repo, profile_name=PROFILE,
+        lock=lambda _rid: contextlib.nullcontext(),
+        dir_lock=lambda _d: contextlib.nullcontext(),
+    )
+
+    assert outcome.outcome == clone_ops.OUTCOME_MISCONFIGURED
+    ((repo_id, status, message),) = repos.clone_status
+    assert (repo_id, status) == (7, "error") and "clone directory" in message
+
+
+# --- whose path it is, and what counts as a checkout ---------------------------
+
+
+def _clone_of(repo: dict) -> Path:
+    return Path(repo["local_path"])
+
+
+@pytest.mark.parametrize("registered_under", ["themes_19_tpyo", PROFILE])
+def test_a_never_cloned_repo_is_cloned_after_its_profile_or_url_changed(
+    tmp_path, env, registered_under,
+):
+    """The recorded path is stale (old profile name, or the old URL's name) but
+    lies in the clones folder: the run clones and records the real checkout."""
+    repos, _locks = env
+    url = f"file://{_origin(tmp_path, BRANCH)}"
+    stale_url = url if registered_under != PROFILE else "https://example.invalid/o/tpyo.git"
+    stale = default_clone_dir(registered_under, stale_url)
+    repo = {**_row(url, clone_status="manual"), "local_path": str(stale)}
+    assert stale != default_clone_dir(PROFILE, url)
+
+    _ensure_repo_checkout(repo, object(), refresh=True, profile_name=PROFILE)
+
+    target = default_clone_dir(PROFILE, url)
+    assert _clone_of(repo) == target and (target / "theme_x" / "__manifest__.py").is_file()
+    assert repos.local_path == {388: str(target)}
+    assert not stale.exists()
+
+
+def _kill_a_clone(url: str, target: Path) -> None:
+    """Start ``git clone`` and SIGKILL it before anything arrives, as the clone
+    timeout does: its directory stays."""
+    process = subprocess.Popen(
+        ["git", "clone", "--branch", BRANCH, "--single-branch",
+         "--upload-pack", "sleep 60; git-upload-pack", url, str(target)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 30
+        while not (target / ".git" / "config").is_file():
+            assert time.monotonic() < deadline, "git clone wrote no config"
+            time.sleep(0.05)
+    finally:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+
+
+@pytest.mark.parametrize("status", ["pending", "error"])
+def test_what_a_killed_clone_left_is_cloned_again(tmp_path, env, status):
+    repos, _locks = env
+    url = f"file://{_origin(tmp_path, BRANCH)}"
+    repo = _row(url, clone_status=status)
+    target = _clone_of(repo)
+    target.parent.mkdir(parents=True)
+    _kill_a_clone(url, target)
+    assert [p.name for p in target.iterdir()] == [".git"], "precondition: a leftover"
+    assert clone_ops.checkout_state(repo["local_path"], status) == "missing"
+
+    _ensure_repo_checkout(repo, object(), refresh=True, profile_name=PROFILE)
+
+    assert (target / "theme_x" / "__manifest__.py").is_file()
+    assert [s for _rid, s, _m in repos.clone_status] == ["pending", "cloned"]
+
+
+def test_a_directory_with_files_in_it_is_never_removed(env):
+    """A ``.git`` without a commit next to files is not a killed clone."""
+    repos, _locks = env
+    url = "https://example.invalid/o/kept.git"
+    target = default_clone_dir(PROFILE, url)
+    target.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(target)], check=True, capture_output=True)
+    (target / "notes.txt").write_text("mine")
+
+    assert clone_ops.checkout_state(str(target), "error") == "present"
+    clone_ops.ensure_checkout(
+        {"id": 5, "url": url, "branch": BRANCH, "ssh_key_id": None},
+        profile_name=PROFILE,
+        lock=lambda _rid: contextlib.nullcontext(),
+        dir_lock=lambda _d: contextlib.nullcontext(),
+    )
+
+    assert (target / "notes.txt").read_text() == "mine"
+
+
+@pytest.mark.parametrize("where,status,expected", [
+    ("nowhere", "manual", "missing"),
+    ("", "manual", "missing"),
+    ("managed", "manual", "missing"),
+    ("managed", "pending", "missing"),
+    ("managed", "error", "missing"),
+    ("managed", "cloned", "unavailable"),
+    ("managed-empty", "manual", "missing"),
+    ("managed-files", "cloned", "present"),
+    ("by-path", "manual", "unavailable"),
+    ("by-path", "error", "unavailable"),
+    ("by-path", "cloned", "unavailable"),
+    ("by-path-empty", "manual", "present"),
+    ("by-path-lone-git", "manual", "present"),
+])
+def test_the_checkout_state_of_a_row(tmp_path, env, where, status, expected):
+    managed = default_clone_dir(PROFILE, "https://example.invalid/o/state.git")
+    by_path = tmp_path / "mnt" / "state"
+    path = {"": "", "nowhere": "", "managed": managed, "managed-empty": managed,
+            "managed-files": managed, "by-path": by_path, "by-path-empty": by_path,
+            "by-path-lone-git": by_path}[where]
+    if where in ("managed-empty", "by-path-empty"):
+        path.mkdir(parents=True)
+    if where == "managed-files":
+        path.mkdir(parents=True)
+        (path / "x").write_text("x")
+    if where == "by-path-lone-git":
+        path.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(path)], check=True, capture_output=True)
+
+    assert clone_ops.checkout_state(str(path), status) == expected
+
+
+# --- what a user reads after a failed clone: the reason and the log ------------
+
+
+def _attempt(url: str, repo_id: int = 388) -> clone_ops.CloneOutcome:
+    return clone_ops.ensure_checkout(
+        {"id": repo_id, "url": url, "branch": BRANCH, "ssh_key_id": None},
+        profile_name=PROFILE,
+        lock=lambda _rid: contextlib.nullcontext(),
+        dir_lock=lambda _d: contextlib.nullcontext(),
+    )
+
+
+@pytest.fixture
+def logs(tmp_path, monkeypatch):
+    monkeypatch.setenv("INDEXER_JOB_LOG_DIR", str(tmp_path / "logs"))
+    return job_logs
+
+
+@pytest.mark.parametrize("remote,said", [
+    ("main", f"fatal: Remote branch {BRANCH} not found in upstream origin"),
+    (None, "does not appear to be a git repository"),
+])
+def test_a_failed_clone_leaves_gits_reason_on_the_row_and_its_output_in_the_log(
+    tmp_path, env, logs, remote, said,
+):
+    """An index run is the cloner here: the row's error and the row's log must
+    both be of this attempt."""
+    repos, _locks = env
+    url = f"file://{_origin(tmp_path, remote)}" if remote else f"file://{tmp_path}/no.git"
+    with logs.open_clone_log(388) as old:
+        old.write(b"git@host: Permission denied (publickey). (an older attempt)\n")
+
+    _attempt(url)
+
+    message = repos.clone_status[-1][2]
+    assert said in message and message.startswith("fatal:"), message
+    assert "exit status" not in message and "Command" not in message
+    log = logs.read_clone_log_tail(388)["tail"]
+    assert "older attempt" not in log
+    assert message in log and "Cloning into" in log, log
+    assert log.rstrip().endswith(f"failed: {message}")
+
+
+def test_a_later_successful_clone_replaces_the_failed_attempts_log(tmp_path, env, logs):
+    with logs.open_clone_log(388) as old:
+        old.write(b"fatal: an older attempt\n")
+
+    _attempt(f"file://{_origin(tmp_path, BRANCH)}")
+
+    log = logs.read_clone_log_tail(388)["tail"]
+    assert "older attempt" not in log and "git clone of" in log
+    assert log.rstrip().endswith("succeeded")
+
+
+def test_the_log_and_the_reason_carry_no_url_credential(env, logs):
+    repos, _locks = env
+    url = "https://bot:ghp_SECRET@127.0.0.1:1/o/r.git"
+
+    _attempt(url)
+
+    message = repos.clone_status[-1][2]
+    log = logs.read_clone_log_tail(388)["tail"]
+    assert "ghp_SECRET" not in message and "ghp_SECRET" not in log
+    assert message.startswith("fatal:") and "***@127.0.0.1" in log
+
+
+def test_a_credential_git_or_ssh_prints_never_reaches_the_log(logs):
+    """Git hides most of them itself; a hook, a proxy or a server may not."""
+    failure = subprocess.CalledProcessError(
+        128, ["git", "clone"],
+        stderr=b"remote: see https://bot:ghp_SECRET@host/help\nfatal: denied\n",
+    )
+
+    clone_ops.record_attempt(
+        {"id": 388, "url": "https://host/r.git", "branch": BRANCH}, "git clone",
+        failure=failure,
+    )
+
+    log = logs.read_clone_log_tail(388)["tail"]
+    assert "ghp_SECRET" not in log and "https://***@host/help" in log
+
+
+def test_a_spawned_cloner_keeps_writing_its_own_log(tmp_path, logs):
+    """Its stderr is the log file: rewriting it here would clobber what it wrote."""
+    url = f"file://{_origin(tmp_path, 'main')}"
+    home = tmp_path / "home"
+    program = (
+        "import contextlib, sys\n"
+        "from unittest.mock import MagicMock, patch\n"
+        "from src import clone_ops\n"
+        "print('cloner started', file=sys.stderr, flush=True)\n"
+        "with patch('src.db.pg.repo_store', return_value=MagicMock()):\n"
+        "    clone_ops.ensure_checkout(\n"
+        f"        {{'id': 388, 'url': {url!r}, 'branch': {BRANCH!r}, 'ssh_key_id': None}},\n"
+        f"        profile_name={PROFILE!r},\n"
+        "        lock=lambda _r: contextlib.nullcontext(),\n"
+        "        dir_lock=lambda _d: contextlib.nullcontext())\n"
+    )
+    with logs.open_clone_log(388) as log_file:
+        subprocess.run(
+            [sys.executable, "-c", program], stderr=log_file, check=True,
+            env={**os.environ, "HOME": str(home)}, cwd=Path(__file__).resolve().parents[1],
+        )
+
+    log = logs.read_clone_log_tail(388)["tail"]
+    assert log.startswith("cloner started"), log
+    assert f"Remote branch {BRANCH} not found" in log
+    assert "made by an index run" not in log
+
+
+def test_an_unwritable_log_never_fails_the_clone(tmp_path, env, monkeypatch, caplog):
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    monkeypatch.setenv("INDEXER_JOB_LOG_DIR", str(blocker / "logs"))
+
+    outcome = _attempt(f"file://{_origin(tmp_path, BRANCH)}")
+
+    assert outcome.ok
+    assert "cannot write its clone log" in caplog.text
+

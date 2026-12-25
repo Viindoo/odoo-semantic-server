@@ -209,7 +209,7 @@ async def job_status(request: Request, job_id: int):
 
     log = None
     if is_admin:
-        from src.web_ui.helpers.job_logs import read_job_log_tail
+        from src.job_logs import read_job_log_tail
 
         log = read_job_log_tail(job["id"])
 

@@ -321,3 +321,59 @@ def test_clone_profile_max_parallel_caps_workers(tmp_path):
 
     assert rc == 0
     assert counter["peak"] <= 2, f"peak concurrency was {counter['peak']}, expected ≤ 2"
+
+
+def test_add_repo_on_a_used_clone_directory_exits_2_with_one_line(migrated_pg, tmp_path):
+    test_dsn = get_test_dsn()
+    if test_dsn is None:
+        pytest.skip("PostgreSQL not available (PG_ADMIN_DSN not set)")
+    cfg = tmp_path / "odoo-semantic.conf"
+    cfg.write_text(f"[database]\npg_dsn = {test_dsn}\n")
+    env = {"ODOO_SEMANTIC_CONF": str(cfg)}
+    _run(["add-profile", "viindoo_17", "--version", "17.0", "--shared"], env_extra=env)
+    add = ["add-repo", "--profile", "viindoo_17", "--branch", "17.0", "--url"]
+    first = _run([*add, "https://example.invalid/a/addons"], env_extra=env)
+
+    second = _run([*add, "https://example.invalid/b/addons"], env_extra=env)
+    nameless = _run([*add, "https://example.invalid/b/.."], env_extra=env)
+
+    assert first.returncode == 0, first.stderr
+    for res, cause in ((second, "example.invalid/a/addons"), (nameless, "clone directory")):
+        assert res.returncode == 2, res.stderr
+        assert cause in res.stderr and "Traceback" not in res.stderr
+
+
+def test_clone_profile_clones_the_missing_checkouts_only(tmp_path, monkeypatch):
+    """Never a checkout that is there (an operator's, registered by path) and
+    never one OSM does not make."""
+    from unittest.mock import MagicMock, patch
+
+    from src.git_utils import default_clone_dir
+    from src.manager.__main__ import _cmd_clone_profile
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    there = tmp_path / "operator"
+    there.mkdir()
+    rows = [
+        (1, there, "manual"),                                       # present
+        (2, tmp_path / "unmounted", "manual"),                      # by path, gone
+        (3, default_clone_dir("myprofile", "x/vanished"), "cloned"),
+        (4, default_clone_dir("myprofile", "x/never"), "manual"),   # missing
+    ]
+    store = MagicMock()
+    store.get_repos_for_profile.return_value = [
+        {**_make_repo(i, f"https://example.invalid/o/r{i}.git", status),
+         "local_path": str(path)}
+        for i, path, status in rows
+    ]
+
+    with (
+        patch("src.db.pg.repo_store", return_value=store),
+        patch("src.manager.__main__.repo_store", return_value=store),
+        patch("subprocess.run") as run,
+    ):
+        run.return_value.returncode = 0
+        rc = _cmd_clone_profile(_make_args(), conn=None)
+
+    assert rc == 0
+    assert [call.args[0][-1] for call in run.call_args_list] == ["4"]

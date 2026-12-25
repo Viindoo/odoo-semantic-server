@@ -79,6 +79,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
+from src import clone_ops
 from src.db.module_presence import ModulePresenceStore
 from src.indexer import incremental as _incremental
 from src.indexer.lifecycle import reconcile_may_retry
@@ -368,13 +369,15 @@ def _audit_repo(repo: dict, *, conn, store, writer: ReadOnlyWriter) -> tuple[dic
     entry = _new_repo_entry(repo)
     local_path = entry["local_path"]
     repo_path = Path(local_path)
-    if not local_path or not repo_path.is_dir():
+    state = clone_ops.checkout_state(local_path, repo.get("clone_status"))
+    if state != clone_ops.CHECKOUT_PRESENT:
         entry["next_run"] = "not_cloned"
+        next_run = (
+            "clones it" if state == clone_ops.CHECKOUT_MISSING
+            else "does not clone it and reports it unavailable (exit 3)"
+        )
         entry["attention"].append(
-            "no checkout on disk: the next index run clones it when its clone never "
-            "succeeded (clone_status pending / error, or manual at the clone directory "
-            "OSM manages), otherwise reports it unavailable (exit 3); nothing of it is "
-            "observed"
+            f"no checkout on disk: the next index run {next_run}; nothing of it is observed"
         )
         return entry, None
 
