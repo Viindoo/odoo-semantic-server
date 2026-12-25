@@ -120,10 +120,11 @@ def astro_server():
 
 
 @pytest.fixture(scope="session")
-def api_server(pg_conn):
+def api_server(pg_conn, _ephemeral_pg_db):
     """Start FastAPI web_ui app in background on port 8003 (admin tests only).
 
-    Re-uses pg_conn from tests/conftest.py for DB env setup.
+    Runs on the session's test database (``_ephemeral_pg_db``, the DSN of
+    tests/conftest.py), the one ``pg_conn`` is connected to.
     Sets PG_DSN + FERNET_KEY + WEBUI_AUTH_DISABLED for test isolation.
     """
     from cryptography.fernet import Fernet
@@ -132,9 +133,7 @@ def api_server(pg_conn):
 
     run_migrations(pg_conn)
 
-    pg_dsn = os.environ.get("PG_TEST_DSN", os.environ.get("PG_DSN", ""))
-    if not pg_dsn:
-        pytest.skip("PG_TEST_DSN not set — cannot start api_server fixture")
+    pg_dsn = _ephemeral_pg_db
 
     env = os.environ.copy()
     env["PG_DSN"] = pg_dsn
