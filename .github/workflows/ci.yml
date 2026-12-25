@@ -198,7 +198,20 @@ jobs:
         working-directory: site
 
       - name: Run admin browser tests
-        run: uv run pytest tests/browser/admin/ -v -rs -m "browser and postgres" --tb=short
+        run: uv run pytest tests/browser/admin/ -v -rs -m "browser and postgres" --tb=short --junitxml=admin-browser.xml
+
+      - name: Fail when an admin browser test was skipped
+        # The job provides everything the suite needs, so a skip means a test
+        # did not run although the job reports success.
+        run: |
+          python3 - <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          suite = ET.parse("admin-browser.xml").getroot().find("testsuite")
+          tests, skipped = int(suite.get("tests")), int(suite.get("skipped"))
+          print(f"{tests} tests, {skipped} skipped")
+          sys.exit(1 if skipped or not tests else 0)
+          PY
 
   browser-tests-public:
     # Public browser tests — require only Astro preview (no Postgres, no FastAPI)
