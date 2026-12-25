@@ -607,25 +607,25 @@ jobs:
     steps:
       - name: "Astro smoke — landing page GET /"
         run: |
-          status=$(curl -s -o /dev/null -w "%{http_code}" --connect-timeout 5 --max-time 15 --retry 4 --retry-delay 5 --retry-connrefused --retry-all-errors https://odoo-semantic.viindoo.com/ 2>/dev/null || true)
+          status=$(curl -sS -o /dev/null -w "%{http_code}" --connect-timeout 5 --max-time 15 --retry 4 --retry-delay 5 --retry-connrefused --retry-all-errors https://odoo-semantic.viindoo.com/ 2>curl.err) || { echo "curl exit code: $?"; cat curl.err; }
           echo "Landing page status: $status"
           [ "$status" = "200" ] || (echo "Expected 200, got $status" && exit 1)
 
       - name: "Astro smoke — canonical login page GET /login"
         run: |
-          status=$(curl -s -o /dev/null -w "%{http_code}" --connect-timeout 5 --max-time 15 --retry 4 --retry-delay 5 --retry-connrefused --retry-all-errors https://odoo-semantic.viindoo.com/login 2>/dev/null || true)
+          status=$(curl -sS -o /dev/null -w "%{http_code}" --connect-timeout 5 --max-time 15 --retry 4 --retry-delay 5 --retry-connrefused --retry-all-errors https://odoo-semantic.viindoo.com/login 2>curl.err) || { echo "curl exit code: $?"; cat curl.err; }
           echo "Login page status: $status"
           [ "$status" = "200" ] || (echo "Expected 200, got $status" && exit 1)
 
       - name: "Astro smoke — /admin/login 301 redirect"
         run: |
-          status=$(curl -s -o /dev/null -w "%{http_code}" --connect-timeout 5 --max-time 15 --retry 4 --retry-delay 5 --retry-connrefused --retry-all-errors https://odoo-semantic.viindoo.com/admin/login 2>/dev/null || true)
+          status=$(curl -sS -o /dev/null -w "%{http_code}" --connect-timeout 5 --max-time 15 --retry 4 --retry-delay 5 --retry-connrefused --retry-all-errors https://odoo-semantic.viindoo.com/admin/login 2>curl.err) || { echo "curl exit code: $?"; cat curl.err; }
           echo "Admin login redirect status: $status"
           [ "$status" = "301" ] || (echo "Expected 301 permanent redirect, got $status" && exit 1)
 
       - name: "FastAPI JSON smoke — GET /api/auth/verify (expect 401 no cookie)"
         run: |
-          status=$(curl -s -o /dev/null -w "%{http_code}" --connect-timeout 5 --max-time 15 --retry 4 --retry-delay 5 --retry-connrefused --retry-all-errors https://odoo-semantic.viindoo.com/api/auth/verify 2>/dev/null || true)
+          status=$(curl -sS -o /dev/null -w "%{http_code}" --connect-timeout 5 --max-time 15 --retry 4 --retry-delay 5 --retry-connrefused --retry-all-errors https://odoo-semantic.viindoo.com/api/auth/verify 2>curl.err) || { echo "curl exit code: $?"; cat curl.err; }
           echo "FastAPI auth verify status: $status"
           [ "$status" = "401" ] || (echo "Expected 401 no cookie, got $status" && exit 1)
 
@@ -641,7 +641,7 @@ jobs:
         # Revisit upward if the index grows materially. Requires python3 (present
         # on ubuntu-latest).
         run: |
-          body=$(curl -s --connect-timeout 5 --max-time 20 --retry 4 --retry-delay 5 --retry-connrefused --retry-all-errors https://odoo-semantic.viindoo.com/ready 2>/dev/null || true)
+          body=$(curl -sS --connect-timeout 5 --max-time 20 --retry 4 --retry-delay 5 --retry-connrefused --retry-all-errors https://odoo-semantic.viindoo.com/ready 2>curl.err) || { echo "curl exit code: $?"; cat curl.err; }
           echo "$body"
           fields=$(printf '%s' "$body" | python3 -c "import sys, json; print(json.load(sys.stdin)['embeddings_by_chunk_type'].get('field', 0))" 2>/dev/null || echo 0)
           echo "field embeddings: $fields"
