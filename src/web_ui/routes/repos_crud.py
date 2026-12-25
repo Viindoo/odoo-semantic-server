@@ -5,7 +5,14 @@
 Mounted by ``repos.py`` under the shared ``/api/repos`` prefix via
 ``include_router`` — path strings stay byte-identical to the pre-split routes.
 
-The SSH-clone spawn in ``add_repo`` goes through
+``add_repo`` (one repository) and ``add_repos`` (up to ``_MAX_BATCH_REPOS`` on
+one profile) register each repository through ``_register_repo``, so both
+apply the same rules: ``git_utils.repo_url_problem`` for the URL (also applied
+by ``update_repo``) and one repository per clone directory in a profile
+(``RepoStore.add_repo`` / ``update_repo``). Only ``add_repo`` starts a clone;
+the repositories of ``add_repos`` are cloned by the next index run.
+
+``add_repo``'s SSH-clone spawn goes through
 ``helpers.subprocess_runner.spawn_cloner``; the test patch surface
 ``src.web_ui.routes.repos.subprocess.Popen`` still reaches it because
 ``subprocess`` is a shared module singleton (patching ``Popen`` on it is global).
@@ -18,14 +25,19 @@ namespace at call time (``repos._*``) so the test patch surface
 import logging
 from pathlib import Path
 
+import psycopg2.errors
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 
 from src.db.audit import audit_action
-from src.db.exceptions import ProfileVisibilityError
+from src.db.exceptions import (
+    CloneDirConflictError,
+    ProfileNotFoundError,
+    ProfileVisibilityError,
+)
 from src.web_ui._json import _json_safe
 from src.web_ui.auth import (
     is_admin_session,
@@ -43,6 +55,9 @@ router = APIRouter()
 # operation typically finishes within a minute.
 _RETRY_AFTER_SECONDS = "60"
 
+# The most repositories one batch add registers.
+_MAX_BATCH_REPOS = 50
+
 
 class AddRepoBody(BaseModel):
     profile: str
@@ -53,22 +68,183 @@ class AddRepoBody(BaseModel):
     ssh_key_id: str = ""
 
 
+class AddReposRow(BaseModel):
+    url: str
+    # Null or blank: the request's ``branch``.
+    branch: str | None = None
+
+
+class AddReposBody(BaseModel):
+    repos: list[AddReposRow] = Field(min_length=1, max_length=_MAX_BATCH_REPOS)
+    branch: str | None = None
+    ssh_key_id: str | None = None
+
+
+class _RepoRefused(Exception):
+    """A repository was not added: nothing of it is stored.
+
+    ``status`` is the batch row's status (``duplicate`` / ``invalid`` /
+    ``error``), ``http_status`` the single add's answer.
+    """
+
+    def __init__(self, status: str, http_status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.http_status = http_status
+        self.message = message
+
+
+def _require_write_scope(request: Request, tenant_id: int | None) -> None:
+    """403 unless the session may write to a resource of *tenant_id* (ADR-0038 D9:
+    ``tenant_write_allowed`` is stricter than is_in_scope)."""
+    if not tenant_write_allowed(resolve_tenant_scope_web(request), tenant_id):
+        raise HTTPException(
+            status_code=403,
+            detail="Write access denied: outside your tenant scope",
+        )
+
+
+def _ssh_key_for(
+    request: Request, requested: str | None, urls: list[str]
+) -> tuple[int | None, str | None]:
+    """The SSH key the SSH urls among *urls* are added with: ``(key id, None)``,
+    or ``(None, why none can be added)``. ``(None, None)`` without an SSH url.
+
+    SSH key selection is NOT a free-form user choice. The deployment uses a
+    single shared admin-managed access keypair: the admin publishes its PUBLIC
+    key and every user adds that public key to their own git host - users never
+    select or install a private key in OSM (only the server-side cloner ever
+    decrypts it). An admin may still target a specific stored key explicitly
+    (key-management surface); a non-admin's client-supplied ssh_key_id is
+    IGNORED and the shared key is resolved server-side. This closes the
+    cross-tenant arbitrary-key-selection hole (code review #183, ADR-0034) - a
+    tenant member can not clone via someone else's key.
+
+    Raises:
+        _RepoRefused: an admin named a key that does not exist (400).
+    """
+    from src.git_utils import is_ssh_url
+
+    if not any(is_ssh_url(url) for url in urls):
+        return None, None
+
+    from src.db.pg import auth_store
+
+    if is_admin_session(request):
+        raw = (requested or "").strip()
+        if not raw.isdecimal():
+            return None, "SSH URL requires an SSH key. Select one from the dropdown."
+        if auth_store().get_ssh_key_by_id(int(raw)) is None:
+            raise _RepoRefused(
+                "invalid", 400,
+                f"SSH key {raw} does not exist. Select one from the dropdown.",
+            )
+        return int(raw), None
+
+    shared_keys = auth_store().list_ssh_keys()  # access_key rows, ordered by id
+    if not shared_keys:
+        return None, (
+            "No shared SSH key configured. Ask an admin to set up an "
+            "SSH key, then add its public key to your git host."
+        )
+    return shared_keys[0]["id"], None
+
+
+def _register_repo(
+    profile: dict, url: str, branch: str, ssh_key: tuple[int | None, str | None]
+) -> int:
+    """Store one repository of *profile*, not yet cloned, and return its id.
+
+    *profile* is the ``profiles`` row the write-scope check approved; *url* and
+    *branch* are stripped; *ssh_key* is :func:`_ssh_key_for`'s answer.
+
+    local_path is server-derived (default_clone_dir); no client path is read.
+
+    Raises:
+        _RepoRefused: nothing was stored.
+    """
+    from src.db.pg import repo_store
+    from src.git_utils import default_clone_dir, is_ssh_url, repo_url_problem
+
+    if not url:
+        raise _RepoRefused("invalid", 400, "Repository URL is required.")
+    if not branch:
+        raise _RepoRefused("invalid", 400, "Branch is required.")
+    problem = repo_url_problem(url)
+    if problem:
+        raise _RepoRefused("invalid", 400, problem)
+    ssh_key_id, no_key_reason = ssh_key if is_ssh_url(url) else (None, None)
+    if is_ssh_url(url) and ssh_key_id is None:
+        raise _RepoRefused("invalid", 400, no_key_reason)
+
+    try:
+        return repo_store().add_repo(
+            profile_id=profile["id"],
+            url=url,
+            branch=branch,
+            local_path=str(default_clone_dir(profile["name"], url)),
+            ssh_key_id=ssh_key_id,
+            # clone_status is the git-clone lifecycle (manual/pending/cloned/error),
+            # set by set_clone_status. Distinct from `status` (indexer lifecycle:
+            # pending/running/done/error, set by update_repo_status). 'manual' at
+            # the managed clone directory means "not cloned yet": the cloner, or
+            # else the next index run, clones it there. `status` defaults to
+            # 'pending' - freshly added, not yet indexed.
+            clone_status="manual",
+            # The tenant the write-scope check approved: add_repo re-reads the
+            # profile under a row lock and raises ProfileVisibilityError when an
+            # admin moved it to another tenant in between (TOCTOU guard).
+            tenant_id=profile.get("tenant_id"),
+        )
+    except psycopg2.errors.UniqueViolation as e:  # (url, branch, profile_id)
+        raise _RepoRefused(
+            "duplicate", 409,
+            f"This repository URL is already registered on branch {branch!r} "
+            "in this profile.",
+        ) from e
+    except CloneDirConflictError as e:
+        raise _RepoRefused("invalid", 409, str(e)) from e
+    except ProfileNotFoundError as e:
+        raise _RepoRefused("error", 404, "Profile not found.") from e
+    except ProfileVisibilityError as e:
+        _logger.warning("Add repo refused, profile tenant changed during the request: %s", e)
+        raise _RepoRefused(
+            "error", 409,
+            "The profile's tenant changed while the repo was being added;"
+            " nothing was added. Reload the page and try again.",
+        ) from e
+    except Exception as e:
+        _logger.warning("Add repo to profile %s failed: %s", profile["name"], e)
+        raise _RepoRefused("error", 500, "Failed to add the repository.") from e
+
+
+def _refusal_response(refusal: _RepoRefused) -> JSONResponse:
+    return JSONResponse(
+        _json_safe({"ok": False, "error": refusal.message}),
+        status_code=refusal.http_status,
+    )
+
+
 @router.post("/repos")
 @audit_action("repo.create")
 async def add_repo(
     body: AddRepoBody, request: Request, _user_id: int = Depends(require_authenticated)
 ):
-    """Add a repo to a profile. Triggers async clone for SSH URLs.
+    """Add a repo to a profile. Triggers async clone for SSH URLs; other URLs
+    are cloned by the next index run.
 
     W2: open to authenticated non-admin users within their tenant scope.
     Non-admin may only add repos to profiles belonging to their tenant
     (shared/null profiles are admin-only; cross-tenant is 403).
 
-    local_path is always server-derived via default_clone_dir(profile, url) —
+    local_path is always server-derived via default_clone_dir(profile, url) -
     user-supplied local_path values are not accepted (WI-G server-managed paths).
-    """
-    from src.git_utils import default_clone_dir, is_ssh_url
 
+    400: empty url or branch, a URL ``repo_url_problem`` refuses, SSH url
+    without a usable key, unknown ssh_key_id.
+    409: (url, branch) is already registered in the profile, or another of its
+    repos uses the clone directory.
+    """
     # Bug (i) fix: early 404 guard for both SSH and HTTPS paths (W1, ADR-0038).
     try:
         from src.db.pg import repo_store
@@ -82,124 +258,132 @@ async def add_repo(
             _json_safe({"error": f"Profile '{body.profile}' not found."}),
             status_code=404,
         )
-    profile_row = profiles_list[0]
-    profile_id = profile_row["id"]
-    profile_tenant_id = profile_row.get("tenant_id")
+    profile = profiles_list[0]
+    _require_write_scope(request, profile.get("tenant_id"))
 
-    # W2: write-scope check — tenant_write_allowed is stricter than is_in_scope
-    scope = resolve_tenant_scope_web(request)
-    if not tenant_write_allowed(scope, profile_tenant_id):
-        raise HTTPException(
-            status_code=403,
-            detail="Write access denied: outside your tenant scope",
-        )
+    from src.git_utils import is_ssh_url
 
-    if is_ssh_url(body.url):
-        # SSH key selection is NOT a free-form user choice. The deployment uses a
-        # single shared admin-managed access keypair: the admin publishes its
-        # PUBLIC key and every user adds that public key to their own git host —
-        # users never select or install a private key in OSM (only the server-side
-        # cloner ever decrypts it). An admin may still target a specific stored key
-        # explicitly (key-management surface); a non-admin's client-supplied
-        # ssh_key_id is IGNORED and the shared key is resolved server-side. This
-        # closes the cross-tenant arbitrary-key-selection hole (code review #183,
-        # ADR-0034) — a tenant member can no longer clone via someone else's key.
-        if is_admin_session(request):
-            if not body.ssh_key_id or not body.ssh_key_id.strip().isdigit():
-                return JSONResponse(
-                    _json_safe(
-                        {"error": "SSH URL requires an SSH key. Select one from the dropdown."}
-                    ),
-                    status_code=400,
-                )
-            ssh_key_id_int = int(body.ssh_key_id.strip())
-        else:
-            from src.db.pg import auth_store
-            shared_keys = auth_store().list_ssh_keys()  # access_key rows, ordered by id
-            if not shared_keys:
-                return JSONResponse(
-                    _json_safe({
-                        "error": "No shared SSH key configured. Ask an admin to set up an "
-                                 "SSH key, then add its public key to your git host.",
-                    }),
-                    status_code=400,
-                )
-            ssh_key_id_int = shared_keys[0]["id"]
-        repo_id: int | None = None
-        try:
-            target_dir = default_clone_dir(body.profile, body.url)
-            repo_id = repo_store().add_repo(
-                profile_id=profile_id,
-                url=body.url,
-                branch=body.branch,
-                local_path=str(target_dir),
-                ssh_key_id=ssh_key_id_int,
-                # clone_status is the git-clone lifecycle (manual/pending/cloned/error),
-                # set by set_clone_status. Distinct from `status` (indexer lifecycle:
-                # pending/running/done/error, set by update_repo_status). The repo starts
-                # with clone_status='manual' (not yet cloned); a background clone process
-                # immediately transitions it to 'pending'. `status` defaults to 'pending'
-                # (indexer lifecycle) — repo is freshly added, not yet indexed.
-                clone_status="manual",
-                # The tenant the write-scope check approved: add_repo re-reads the
-                # profile FOR SHARE and raises ProfileVisibilityError when an admin
-                # moved the profile to another tenant in between (TOCTOU guard).
-                tenant_id=profile_tenant_id,
-            )
-        except ProfileVisibilityError as e:
-            return _tenant_changed_response(e)
-        except Exception as e:
-            _logger.warning("Add SSH repo failed: %s", e)
+    url = body.url.strip()
+    try:
+        ssh_key = _ssh_key_for(request, body.ssh_key_id, [url])
+        repo_id = _register_repo(profile, url, body.branch.strip(), ssh_key)
+    except _RepoRefused as e:
+        return _refusal_response(e)
 
-        if repo_id is not None:
-            from src.web_ui.helpers.subprocess_runner import spawn_cloner
+    if not is_ssh_url(url):
+        return JSONResponse(_json_safe({"ok": True, "repo_id": repo_id}))
 
-            spawn_cloner(repo_id)
-            return JSONResponse(_json_safe({
-                "ok": True,
-                "repo_id": repo_id,
-                "clone_status": "pending",
-            }))
+    from src.web_ui.helpers.subprocess_runner import spawn_cloner
+
+    try:
+        spawn_cloner(repo_id)
+    except Exception as e:
+        _logger.warning("Clone of new repo id=%s could not be started: %s", repo_id, e)
         return JSONResponse(
-            _json_safe({"ok": False, "error": "Failed to add SSH repo"}),
+            _json_safe({
+                "ok": False,
+                "repo_id": repo_id,
+                "error": "The repository was added, but its clone could not be started.",
+            }),
             status_code=500,
         )
+    return JSONResponse(_json_safe({
+        "ok": True,
+        "repo_id": repo_id,
+        "clone_status": "pending",
+    }))
 
-    # HTTPS / file:// — derive local_path server-side (WI-G: no user-supplied path)
+
+@router.post("/profiles/{profile_id}/repos")
+@audit_action("repo.create", target_param="profile_id")
+async def add_repos(
+    profile_id: int,
+    body: AddReposBody,
+    request: Request,
+    _user_id: int = Depends(require_authenticated),
+):
+    """Add up to ``_MAX_BATCH_REPOS`` repos to one profile.
+
+    Each row follows the rules of ``add_repo`` and is independent of the
+    others: a refused row does not stop the rest. A row's own ``branch`` wins
+    over the request's ``branch``.
+
+    No clone is started: every added row is ``clone_status`` 'manual' and the
+    profile's next index run clones it, one checkout per run worker. (A cloner
+    per row would hold the git locks the index run needs, and that run skips a
+    locked repo.)
+
+    Response 200: ``{"ok", "profile_id", "added", "skipped", "results"}``;
+    ``results`` holds one ``{"url", "branch", "status", "repo_id",
+    "clone_status", "error"}`` per row, in request order, ``url`` and
+    ``branch`` as they are stored (stripped, branch resolved). ``status``:
+    ``added``, ``duplicate`` ((url, branch) already in the profile or given
+    earlier in this request), ``invalid`` (the caller can fix it) or ``error``.
+
+    Refused as a whole, nothing added: 404 unknown profile, 403 outside the
+    write scope, 400 unknown ssh_key_id, 422 body shape or row count.
+    """
+    # Off the event loop: up to _MAX_BATCH_REPOS synchronous transactions.
+    return await run_in_threadpool(_add_repos, profile_id, body, request)
+
+
+def _add_repos(profile_id: int, body: AddReposBody, request: Request) -> JSONResponse:
     try:
-        target_dir = default_clone_dir(body.profile, body.url)
-        repo_store().add_repo(
-            profile_id=profile_id,
-            url=body.url,
-            branch=body.branch,
-            local_path=str(target_dir),
-            ssh_key_id=None,
-            # clone_status is the git-clone lifecycle (not the indexer lifecycle).
-            # 'manual' means "no auto-clone triggered"; the indexer will pick it up
-            # via the normal index flow. `status` (indexer lifecycle) defaults to
-            # 'pending' — correct, repo is new and has not been indexed yet.
-            clone_status="manual",
-            # The tenant the write-scope check approved (TOCTOU guard, see above).
-            tenant_id=profile_tenant_id,
-        )
-    except ProfileVisibilityError as e:
-        return _tenant_changed_response(e)
+        from src.db.pg import repo_store
+
+        profile = repo_store().get_profile_by_id(profile_id)
     except Exception as e:
-        _logger.warning("Add repo failed: %s", e)
-        return JSONResponse(_json_safe({"error": str(e)}), status_code=500)
-    return JSONResponse(_json_safe({"ok": True}))
+        _logger.warning("Add repos: could not read profile %s: %s", profile_id, e)
+        return JSONResponse(
+            _json_safe({"ok": False, "error": "Failed to read the profile."}),
+            status_code=500,
+        )
+    if profile is None:
+        return JSONResponse(_json_safe({"error": "Profile not found."}), status_code=404)
+    _require_write_scope(request, profile.get("tenant_id"))
 
+    default_branch = (body.branch or "").strip()
+    rows = [
+        (row.url.strip(), (row.branch or "").strip() or default_branch)
+        for row in body.repos
+    ]
+    try:
+        ssh_key = _ssh_key_for(request, body.ssh_key_id, [url for url, _ in rows])
+    except _RepoRefused as e:
+        return _refusal_response(e)
 
-def _tenant_changed_response(e: Exception) -> JSONResponse:
-    """409: the profile's tenant changed between the write-scope check and the insert."""
-    _logger.warning("Add repo refused, profile tenant changed during the request: %s", e)
-    return JSONResponse(
-        _json_safe({
-            "error": "The profile's tenant changed while the repo was being added;"
-                     " nothing was added. Reload the page and try again.",
-        }),
-        status_code=409,
+    results: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for url, branch in rows:
+        result = {
+            "url": url, "branch": branch, "status": "added",
+            "repo_id": None, "clone_status": None, "error": None,
+        }
+        try:
+            if url and branch:
+                if (url, branch) in seen:
+                    raise _RepoRefused(
+                        "duplicate", 409, "Given earlier in this request.",
+                    )
+                seen.add((url, branch))
+            repo_id = _register_repo(profile, url, branch, ssh_key)
+            result.update(repo_id=repo_id, clone_status="manual")
+        except _RepoRefused as e:
+            result.update(status=e.status, error=e.message)
+        results.append(result)
+
+    added_ids = [r["repo_id"] for r in results if r["status"] == "added"]
+    skipped = len(results) - len(added_ids)
+    request.state.audit_detail.update(
+        {"added": len(added_ids), "skipped": skipped, "repo_ids": added_ids}
     )
+    return JSONResponse(_json_safe({
+        "ok": True,
+        "profile_id": profile_id,
+        "added": len(added_ids),
+        "skipped": skipped,
+        "results": results,
+    }))
 
 
 @router.get("/ssh-keys-list")
@@ -247,8 +431,12 @@ async def update_repo(
     use the stored sha — avoiding a costly full reindex after a metadata edit.
 
     local_path is server-managed and cannot be changed via this endpoint (WI-G).
+
+    ``url`` and ``branch`` are stored stripped. 400: a URL ``repo_url_problem``
+    refuses, or an empty branch. 409: (url, branch) is already registered in the
+    profile, or the new URL would be cloned into another repo's directory.
     """
-    from src.git_utils import is_ssh_url
+    from src.git_utils import is_ssh_url, repo_url_problem
 
     try:
         from src.db.exceptions import RepoConflictError, RepoNotFoundError
@@ -278,7 +466,15 @@ async def update_repo(
         except Exception:
             pass
 
-        effective_url = body.url if body.url is not None else existing["url"]
+        url = body.url.strip() if body.url is not None else None
+        branch = body.branch.strip() if body.branch is not None else None
+        problem = repo_url_problem(url) if url is not None else None
+        if branch == "":
+            problem = "Branch is required."
+        if problem:
+            return JSONResponse(_json_safe({"error": problem}), status_code=400)
+
+        effective_url = url if url is not None else existing["url"]
 
         # SSH key is server-managed for non-admins (ADR-0038 D13): a non-admin's
         # client-supplied ssh_key_id / clear_ssh_key is IGNORED so they cannot point
@@ -325,8 +521,8 @@ async def update_repo(
         # local_path is NOT passed — server-managed only (WI-G)
         updated_fields = repo_store().update_repo(
             repo_id,
-            url=body.url,
-            branch=body.branch,
+            url=url,
+            branch=branch,
             ssh_key_id=patch_ssh_key_id,
             clear_ssh_key=patch_clear_ssh_key,
         )
@@ -335,10 +531,10 @@ async def update_repo(
         # raw client request, so the audit row reflects what actually changed).
         try:
             after: dict = {}
-            if body.url is not None:
-                after["url"] = body.url
-            if body.branch is not None:
-                after["branch"] = body.branch
+            if url is not None:
+                after["url"] = url
+            if branch is not None:
+                after["branch"] = branch
             if patch_clear_ssh_key:
                 after["ssh_key_id"] = None
             elif patch_ssh_key_id is not None:
@@ -455,12 +651,14 @@ async def core_symbol_counts(request: Request, repo_id: int):
     counts for every version present in the graph so the UI can show zero-
     vs-nonzero status badges.
 
-    JSON response: ``{"counts": {"17.0": 1234, "16.0": 0, ...}}``
+    JSON response: ``{"counts": {"17.0": 1234}}``; ``{"17.0": 0}`` when the graph
+    answered and the repo's version has no CoreSymbol.
 
     Returns 404 when the repo is not found or out-of-scope (no oracle).
     Returns 503 when Postgres / repo-lookup fails.
-    Returns 200 with an empty ``counts`` dict when Neo4j is unavailable or
-    the Neo4j query fails (graceful degradation - no 503 on graph errors).
+    Returns 200 with an empty ``counts`` dict only when the graph did not
+    answer: Neo4j unavailable or the query failed (graceful degradation - no
+    503 on graph errors).
 
     Security (IDOR sweep #237): repos.tenant_id scopes visibility.
     """
@@ -492,13 +690,15 @@ async def core_symbol_counts(request: Request, repo_id: int):
         try:
             with writer.driver.session() as session:
                 if odoo_version:
-                    # Fast path: only count for the repo's own version
+                    # Fast path: only count for the repo's own version. No
+                    # grouping key: a bare aggregate returns one row (0) when
+                    # nothing matches, a grouped one returns none.
                     result = session.run(
                         "MATCH (cs:CoreSymbol {odoo_version: $v}) "
-                        "RETURN $v AS version, COUNT(cs) AS cnt",
+                        "RETURN COUNT(cs) AS cnt",
                         v=odoo_version,
                     )
-                    counts = {row["version"]: row["cnt"] for row in result}
+                    counts = {odoo_version: row["cnt"] for row in result}
                 else:
                     # Fallback: group all versions (repo has no version attached)
                     result = session.run(

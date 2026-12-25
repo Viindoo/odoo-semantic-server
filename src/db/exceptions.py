@@ -60,6 +60,24 @@ class RepoConflictError(ValueError):
     """Raised when a repo update would violate the UNIQUE(url, branch, profile_id) constraint."""
 
 
+class CloneDirConflictError(RepoConflictError):
+    """Raised when a repo would use the clone directory of another repo of its
+    profile: two repos on one checkout would index and reset each other.
+
+    ``url`` / ``branch`` name the repo that already uses the directory.
+
+    HTTP mapping: 409 Conflict.
+    """
+
+    def __init__(self, url: str, branch: str):
+        super().__init__(
+            f"Another repository of this profile already uses this clone directory: "
+            f"{url} (branch {branch}). A profile holds one repository per clone directory."
+        )
+        self.url = url
+        self.branch = branch
+
+
 class ProfileIndexedError(ValueError):
     """Raised when a profile has indexed repos and the requested field change would
     invalidate their Neo4j data (name or version change requires full re-index).

@@ -9,8 +9,8 @@ Tests cover:
 - Counts returned correctly when Neo4j has CoreSymbol nodes
 - 503 when Postgres is unreachable
 
-Neo4j-dependent tests are marked neo4j and only run when Neo4j is available.
-Mocked tests run with postgres only.
+TestCoreSymbolCountsOnNeo4j is marked neo4j and runs the real query; the mocked
+tests run with postgres only.
 """
 import unittest.mock as mock
 
@@ -19,6 +19,7 @@ import pytest
 
 from src.db.migrate import run_migrations
 from src.web_ui.app import create_app
+from tests.conftest import TEST_VERSION
 
 pytestmark = pytest.mark.postgres
 
@@ -194,3 +195,46 @@ class TestCoreSymbolCountsRoute:
         assert resp.status_code == 503
         body = resp.json()
         assert "error" in body
+
+
+@pytest.mark.neo4j
+class TestCoreSymbolCountsOnNeo4j:
+    """A repo's version with no CoreSymbol answers 0; no answer from the graph
+    answers nothing."""
+
+    async def _counts(self) -> dict:
+        from src.db.pg import repo_store
+
+        pid = repo_store().add_profile("core_counts_graph", TEST_VERSION, shared=True)
+        rid = repo_store().add_repo(
+            profile_id=pid, url="file://local", branch=TEST_VERSION,
+            local_path="/tmp/odoo_core_counts_graph",
+        )
+        async with _async_client(create_app()) as client:
+            resp = await client.get(f"/api/repos/repos/{rid}/core-symbol-counts")
+        assert resp.status_code == 200, resp.text
+        return resp.json()["counts"]
+
+    @pytest.mark.asyncio
+    async def test_an_unindexed_version_counts_zero(self, migrated_pg, clean_neo4j):
+        assert await self._counts() == {TEST_VERSION: 0}
+
+    @pytest.mark.asyncio
+    async def test_an_indexed_version_counts_its_symbols(self, migrated_pg, clean_neo4j):
+        with clean_neo4j.session() as session:
+            session.run(
+                "UNWIND ['a', 'b'] AS name "
+                "CREATE (:CoreSymbol {qualified_name: name, odoo_version: $v})",
+                v=TEST_VERSION,
+            ).consume()
+
+        assert await self._counts() == {TEST_VERSION: 2}
+
+    @pytest.mark.asyncio
+    async def test_an_unreachable_graph_counts_nothing(
+        self, migrated_pg, clean_neo4j, monkeypatch,
+    ):
+        monkeypatch.setenv("NEO4J_URI", "bolt://127.0.0.1:1")
+
+        assert await self._counts() == {}
+

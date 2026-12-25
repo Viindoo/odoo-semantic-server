@@ -1765,10 +1765,10 @@ nằm trong journal (`journalctl -u odoo-semantic-reindex`) và kết quả theo
 repository nằm ở cột Index status.
 
 **Log của job, của clone và của backup.** Mỗi job Web UI ghi stdout + stderr vào
-`$INDEXER_JOB_LOG_DIR/osm-job-<id>.log`; mỗi lượt clone repository do Web UI spawn
-(thêm repository SSH, "Clone all" của profile) ghi vào
-`$INDEXER_JOB_LOG_DIR/osm-clone-<repo id>.log` (mỗi repository một file, lượt clone
-sau ghi đè); mỗi lượt backup khởi động từ trang Operations ghi vào
+`$INDEXER_JOB_LOG_DIR/osm-job-<id>.log`; mỗi lượt clone hoặc fetch một repository ghi vào
+`$INDEXER_JOB_LOG_DIR/osm-clone-<repo id>.log` (mỗi repository một file, lượt sau ghi
+đè, bất kể ai chạy: cloner do Web UI spawn ghi toàn bộ output của nó; index run và lệnh
+CLI ghi output của git khi lỗi, cùng một dòng kết quả); mỗi lượt backup khởi động từ trang Operations ghi vào
 `$INDEXER_JOB_LOG_DIR/osm-backup-<job uuid>.log`. Log clone xem được trong ô Clone của
 trang Repositories ("Clone log") và qua `GET /api/repos/repos/{id}/clone-status`
 (trường `log`, chỉ admin); log backup được stream tới admin trong lúc chạy và có trong
@@ -1778,7 +1778,7 @@ host.
 
 | Env | Mặc định | Ý nghĩa |
 |-----|----------|---------|
-| `INDEXER_JOB_LOG_DIR` | `~/.local/share/odoo-semantic-mcp/job-logs` | Thư mục chứa log job, log clone và log backup (tạo với quyền `0700`, file `0600`). Unit Web UI phải ghi được vào đây: thư mục mặc định nằm trong `ReadWritePaths` của unit; thư mục tuỳ chỉnh phải được thêm vào đó. Không bao giờ đặt dưới `/tmp`: unit đi kèm có `PrivateTmp=true`, khiến `/tmp` không nhìn thấy được từ host và bị xoá sạch mỗi lần restart. |
+| `INDEXER_JOB_LOG_DIR` | `~/.local/share/odoo-semantic-mcp/job-logs` | Thư mục chứa log job, log clone và log backup (tạo với quyền `0700`, file `0600`). Unit Web UI phải ghi được vào đây: thư mục mặc định nằm trong `ReadWritePaths` của unit; thư mục tuỳ chỉnh phải được thêm vào đó, và biến này phải giống nhau cho unit Web UI lẫn unit reindex (đặt trong `.env` chung), nếu không log clone do index run ghi sẽ không hiện trên Web UI. Không bao giờ đặt dưới `/tmp`: unit đi kèm có `PrivateTmp=true`, khiến `/tmp` không nhìn thấy được từ host và bị xoá sạch mỗi lần restart. |
 | `INDEXER_JOB_LOG_RETENTION_DAYS` | `30` | Log cũ hơn số ngày này bị xoá khi job, lượt clone hoặc lượt backup kế tiếp bắt đầu; `0` giữ lại mọi log. |
 
 Trên layout chuẩn:

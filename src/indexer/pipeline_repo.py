@@ -196,6 +196,7 @@ def refresh_before_scan(repo: dict, pg_conn: object | None = None) -> str | None
     # none of them src.web_ui) so this indexer-layer module honours the one-way
     # pipeline rule (src/indexer must not import src.web_ui). Deferred imports keep
     # module load cheap + avoid pulling crypto/DB deps when refresh is off.
+    from src.clone_ops import failure_reason, record_attempt
     from src.git_utils import refresh_repo
     from src.indexer import pipeline as _pipeline
     from src.ssh_key_resolve import SshKeyUnavailable, resolve_ssh_key_pem
@@ -222,6 +223,7 @@ def refresh_before_scan(repo: dict, pg_conn: object | None = None) -> str | None
             "Repo %s: %s - skipping pre-scan fetch, indexing on-disk state",
             url, exc,
         )
+        record_attempt(repo, "git fetch", failure=str(exc))
         return str(exc)
     except Exception as exc:  # noqa: BLE001 - decrypt/DB error (e.g. FERNET_KEY absent)
         # A genuine config/crypto failure resolving the key. Non-fatal for the
@@ -231,7 +233,9 @@ def refresh_before_scan(repo: dict, pg_conn: object | None = None) -> str | None
             "indexing on-disk state instead",
             url, type(exc).__name__, exc,
         )
-        return f"resolving the SSH key: {type(exc).__name__}: {exc}"
+        cause = f"resolving the SSH key: {failure_reason(exc)}"
+        record_attempt(repo, "git fetch", failure=cause)
+        return cause
 
     # ADR-0035 D2: serialize the mutating fetch/reset behind the per-repo advisory
     # lock (same lock id the cloner uses) so a scheduled fetch and an on-demand
@@ -268,6 +272,7 @@ def refresh_before_scan(repo: dict, pg_conn: object | None = None) -> str | None
             "Repo %s: pre-scan fetch failed (%s: %s) - indexing on-disk state instead",
             url, type(exc).__name__, exc,
         )
+        record_attempt(repo, "git fetch", failure=exc)
         return _fetch_cause(exc)
     except Exception as exc:  # noqa: BLE001 - defensive: any git error is non-fatal
         # Any other unexpected error (e.g. OSError from the subprocess machinery)
@@ -277,30 +282,24 @@ def refresh_before_scan(repo: dict, pg_conn: object | None = None) -> str | None
             "indexing on-disk state instead",
             url, type(exc).__name__, exc,
         )
-        return f"{type(exc).__name__}: {exc}"
+        record_attempt(repo, "git fetch", failure=exc)
+        return _fetch_cause(exc)
 
     _logger.info(
         "Repo %s: pre-scan refresh (fetch + reset --hard origin/%s) OK",
         url, branch,
     )
+    record_attempt(repo, "git fetch")
     return None
 
 
 def _fetch_cause(exc: BaseException) -> str:
-    """One line naming a failed fetch: the error and git's last stderr line
-    (``Could not resolve hostname ...``, ``Permission denied (publickey)``)."""
-    cause = f"{type(exc).__name__}: {exc}"
-    stderr = getattr(exc, "stderr", None)
-    if isinstance(stderr, bytes):
-        stderr = stderr.decode("utf-8", "replace")
-    if isinstance(stderr, str):
-        lines = [ln.strip() for ln in stderr.splitlines() if ln.strip()]
-        if lines:
-            cause += f" ({lines[-1]})"
-    # The line lands in lifecycle_attention and the alert mail: never the
-    # credentials of a URL git echoes back (https://user:token@host/...).
-    cause = re.sub(r"(://)[^/@\s]+@", r"\1***@", cause)
-    return " ".join(cause.split())[:300]
+    """One line naming a failed fetch (``clone_ops.failure_reason``: git's own
+    reason, never a URL credential). It lands in lifecycle_attention and the
+    alert mail."""
+    from src.clone_ops import failure_reason
+
+    return failure_reason(exc)[:300]
 
 
 # Marker of a failed pre-scan fetch in ``repos.lifecycle_attention``: the
@@ -472,53 +471,50 @@ def _ensure_repo_checkout(
 ) -> None:
     """Give *repo* a checkout before it is indexed (issue #383 item 2).
 
-    A repo whose ``local_path`` is a directory is left alone (the pre-scan
-    refresh fetches it). Otherwise, when its ``clone_status`` is one a clone
-    is retried for (``clone_ops.CLONE_RETRY_STATUSES``: never cloned, a job
-    that died mid-clone, a failed clone), the clone is tried ONCE per run
+    What to do is ``clone_ops.checkout_state``. ``present``: left alone (the
+    pre-scan refresh fetches it). ``missing``: the clone is tried ONCE per run
     through the cloner's own core (``clone_ops.ensure_checkout``: same
     per-repo advisory lock on the run's connection plus the clone-directory
     lock, same SSH key handling and pinned host keys, same ``clone_status``
     lifecycle). On success ``repo['local_path']`` is the new checkout and the
-    run indexes it.
+    run indexes it. ``unavailable``: never cloned by the run - a missing mount
+    must not be silently replaced by fresh clones.
 
-    Raises :class:`RepoCheckoutUnavailable` when the checkout still does not
-    exist: the clone failed, another worker holds a lock (``busy``), no
-    clone was attempted (``--no-fetch`` keeps the run offline; no database
-    connection to lock and record on). A checkout the operator chose is
-    never replaced behind their back - a missing mount must not be silently
-    replaced by fresh clones: a ``cloned`` row whose directory vanished, and
-    a ``manual`` row whose ``local_path`` is not the clone directory OSM
-    manages (registered by path, e.g. ``apply-preset --base-dir`` /
-    ``--repo-map``), are reported unavailable, not cloned. A ``manual`` row
-    at the managed clone directory (a Web UI registration that was never
-    cloned) is cloned there.
+    Raises :class:`RepoCheckoutUnavailable` when there is no checkout after
+    this: it is ``unavailable``, the clone failed, another worker holds a lock
+    (``busy``), or no clone was attempted (``--no-fetch`` keeps the run
+    offline; no database connection to lock and record on).
     """
     from src import clone_ops
     from src.indexer import pipeline as _pipeline
 
     local_path = repo.get("local_path") or ""
-    if local_path and Path(local_path).is_dir():
-        foreign = clone_ops.foreign_clone_origin(
-            local_path, repo.get("url") or "", profile_name,
-        )
+    status = repo.get("clone_status") or "manual"
+    state = clone_ops.checkout_state(local_path, status)
+    if state == clone_ops.CHECKOUT_PRESENT:
+        foreign = clone_ops.foreign_clone_origin(local_path, repo.get("url") or "")
         if foreign:
-            # Two repos whose URLs end in the same slug share the managed
-            # clone directory: this one would index the other's code.
+            # This repo would index the other origin's code.
             raise RepoCheckoutUnavailable(
                 repo,
                 f"the clone directory {local_path} holds a clone of {foreign}, not "
-                f"{repo.get('url')}; register one of the two repos under another "
-                "profile or remove the stale directory",
+                f"{repo.get('url')}; remove the stale directory, or register one of "
+                "two repos of the same name under another profile",
             )
         return
-    status = repo.get("clone_status") or "manual"
     where = local_path or "(no local_path)"
-    if status not in clone_ops.CLONE_RETRY_STATUSES:
+    if state == clone_ops.CHECKOUT_UNAVAILABLE:
+        if status not in clone_ops.CLONE_RETRY_STATUSES:
+            raise RepoCheckoutUnavailable(
+                repo,
+                f"no checkout at {where} although clone_status is {status!r}; not "
+                "re-cloned automatically (check the disk, then run "
+                f"`python -m src.cloner --repo-id {repo.get('id')}`)",
+            )
         raise RepoCheckoutUnavailable(
             repo,
-            f"no checkout at {where} although clone_status is {status!r}; not re-cloned "
-            "automatically (check the disk, then clone the repo again from the Web UI)",
+            f"no checkout at {where}, a path registered by hand (clone_status "
+            f"{status!r}); not cloned automatically - check the disk or mount",
         )
     if not refresh:
         raise RepoCheckoutUnavailable(
@@ -527,15 +523,6 @@ def _ensure_repo_checkout(
     if pg_conn is None or not profile_name:
         raise RepoCheckoutUnavailable(
             repo, f"no checkout at {where}; clone not attempted (no database connection)",
-        )
-    if status == "manual" and not clone_ops.is_managed_clone_dir(
-        local_path, profile_name, repo.get("url") or "",
-    ):
-        raise RepoCheckoutUnavailable(
-            repo,
-            f"no checkout at {where}, a path registered by hand (clone_status 'manual'); "
-            "not cloned automatically - check the disk or mount, or clone the repo "
-            "from the Web UI",
         )
     _logger.info(
         "Repo %s: no checkout at %s (clone_status %s) - cloning it now",

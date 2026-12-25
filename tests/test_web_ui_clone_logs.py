@@ -68,7 +68,7 @@ async def _login(app, username: str) -> dict:
 
 
 def _assert_private_clone_log(popen, repo_id: int) -> None:
-    from src.web_ui.helpers.job_logs import clone_log_path, job_log_dir
+    from src.job_logs import clone_log_path, job_log_dir
 
     log = popen.call_args.kwargs["stdout"]
     path = clone_log_path(repo_id)
@@ -98,10 +98,13 @@ async def test_an_ssh_repo_clone_logs_privately_in_the_log_dir(world):
 @pytest.mark.asyncio
 async def test_clone_all_logs_each_clone_privately_in_the_log_dir(world):
     from src.db.pg import repo_store
+    from src.git_utils import default_clone_dir
 
     pid = repo_store().add_profile(name="cl_all", odoo_version="17.0", shared=True)
-    rid = repo_store().add_repo(profile_id=pid, url="https://example.invalid/cl.git",
-                                branch="17.0", local_path="/nonexistent/cl")
+    url = "https://example.invalid/cl.git"
+    # as a Web registration records it: clone-all makes OSM's own checkouts only
+    rid = repo_store().add_repo(profile_id=pid, url=url, branch="17.0",
+                                local_path=str(default_clone_dir("cl_all", url)))
     app = create_app()
     cookies = await _login(app, "cl_admin")
     with mock.patch("subprocess.Popen") as popen:
@@ -114,7 +117,7 @@ async def test_clone_all_logs_each_clone_privately_in_the_log_dir(world):
 @pytest.mark.asyncio
 async def test_admins_read_the_clone_log_and_a_member_does_not(world):
     from src.db.pg import repo_store
-    from src.web_ui.helpers.job_logs import clone_log_path
+    from src.job_logs import clone_log_path
 
     pid = repo_store().add_profile(name="cl_status", odoo_version="17.0",
                                    tenant_id=world["tenant"])

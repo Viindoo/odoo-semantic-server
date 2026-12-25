@@ -10,7 +10,9 @@ import pytest
 from src.git_utils import (
     clone_repo,
     default_clone_dir,
+    git_failure_reason,
     is_ssh_url,
+    repo_url_problem,
 )
 
 
@@ -38,6 +40,91 @@ def test_is_ssh_url_true(url):
 )
 def test_is_ssh_url_false(url):
     assert is_ssh_url(url) is False
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://github.com/odoo/odoo",
+        "https://github.com/odoo/odoo.git",
+        "http://git.example.com:8080/group/sub/addons.git",
+        "https://user@example.com/org/repo",
+        "ssh://git@host.example.com/path/repo.git",
+        "ssh://host.example.com:2222/repo.git",
+        "git@github.com:Viindoo/addons.git",
+        "git@github.com:addons",
+        "git@[2001:db8::1]:org/addons.git",
+    ],
+)
+def test_the_web_api_registers_remote_git_urls(url):
+    assert repo_url_problem(url) is None
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "",
+        "file:///tmp/repo",
+        "/tmp/local-path",
+        "local/path",
+        "github.com/odoo/odoo",
+        "--upload-pack=touch/x",
+        "-oProxyCommand=x",
+        "ext::sh -c id",
+        "ext::sh",
+        "HTTPS://github.com/odoo/odoo",
+        "git://github.com/odoo/odoo",
+        "deploy@github.com:org/repo",
+        "https://github.com/odoo/odoo repo",
+        "https://github.com/odoo/odoo\trepo",
+        "https://github.com/odoo/odoo\x00",
+        "https://github.com",
+        "https://github.com/",
+        "https:///org/repo",
+        "https://github.com:port/org/repo",
+        "https://[broken/org/repo",
+        "ssh://-oProxyCommand=x/repo",
+        "ssh://git@-oProxyCommand=x/repo",
+        "git@-oProxyCommand=x:repo",
+        "git@host:",
+        "https://github.com/org/..",
+        "https://github.com/org/.",
+        "https://github.com/org/..git",
+        "https://github.com/org/...git",
+        "https://github.com/org/.git",
+        "git@host:..",
+        "git@host:?x",
+    ],
+)
+def test_the_web_api_refuses_every_other_url_in_one_line(url):
+    problem = repo_url_problem(url)
+    assert problem and "\n" not in problem
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["https://host/org/..", "https://host/org/.", "git@host:org/..git", "file:///a/.."],
+)
+def test_no_url_gets_a_clone_directory_outside_its_profile_directory(url):
+    with pytest.raises(ValueError, match="clone directory"):
+        default_clone_dir("p", url)
+
+
+def test_clone_repo_passes_the_url_as_an_argument_never_as_an_option(tmp_path):
+    url = "--upload-pack=touch should-not-run"
+    with patch("src.git_utils.subprocess.run") as run:
+        clone_repo(url, "17.0", tmp_path / "t", private_key_pem=None, timeout=5)
+
+    argv = run.call_args.args[0]
+    assert argv[argv.index("--") + 1:] == [url, str(tmp_path / "t")]
+
+
+def test_computing_a_clone_directory_creates_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    default_clone_dir("p", "https://example.invalid/o/repo.git")
+
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_default_clone_dir_format(tmp_path, monkeypatch):
@@ -74,7 +161,7 @@ def test_clone_repo_ssh_writes_tmp_then_cleans(tmp_path, monkeypatch):
     captured_argv = []
     captured_tmp_path = []
 
-    def fake_run(cmd, env=None, check=True, timeout=600):
+    def fake_run(cmd, env=None, check=True, timeout=600, stderr=None):
         captured_env.update(env)
         captured_argv.extend(cmd)
         # Capture key file path BEFORE clone_repo's finally cleanup runs.
@@ -123,7 +210,7 @@ def test_clone_repo_cleans_tmp_on_subprocess_failure(tmp_path, monkeypatch):
     target = tmp_path / "out"
     captured_tmp_path = []
 
-    def fake_run(cmd, env=None, check=True, timeout=600):
+    def fake_run(cmd, env=None, check=True, timeout=600, stderr=None):
         gsc = env.get("GIT_SSH_COMMAND", "")
         import re
 
@@ -192,3 +279,108 @@ def test_clone_repo_file_url_integration(tmp_path):
         private_key_pem=None,
     )
     assert (target / "README.md").read_text() == "hello"
+
+
+# --- why a clone or fetch failed: git's own line ------------------------------
+
+
+def _fail(cmd: list[str], stderr: str) -> subprocess.CalledProcessError:
+    return subprocess.CalledProcessError(128, cmd, stderr=stderr.encode())
+
+
+_CLONE = ["git", "clone", "--branch", "20.0", "--", "git@host:o/r.git", "/srv/x"]
+_DENIED = "fatal: Could not read from remote repository.\n"
+_ADVICE = (
+    "\nPlease make sure you have the correct access rights\nand the repository exists.\n"
+)
+
+
+@pytest.mark.parametrize("stderr,reason", [
+    (
+        "Cloning into '/srv/x'...\n"
+        "fatal: Remote branch 20.0 not found in upstream origin\n",
+        "fatal: Remote branch 20.0 not found in upstream origin",
+    ),
+    (
+        "Cloning into '/srv/x'...\ngit@host: Permission denied (publickey).\n"
+        + _DENIED + _ADVICE,
+        "git@host: Permission denied (publickey).",
+    ),
+    (
+        "ssh: Could not resolve hostname host: Name or service not known\n"
+        + _DENIED + _ADVICE,
+        "ssh: Could not resolve hostname host: Name or service not known",
+    ),
+    (
+        "No ED25519 host key is known for host and you have requested strict checking.\n"
+        "Host key verification failed.\n" + _DENIED + _ADVICE,
+        "Host key verification failed.",
+    ),
+    (
+        "ERROR: Repository not found.\n" + _DENIED + _ADVICE,
+        "ERROR: Repository not found.",
+    ),
+    (
+        "error: RPC failed; curl 92 HTTP/2 stream 0 was not closed cleanly\n"
+        "fatal: early EOF\nfatal: fetch-pack: invalid index-pack output\n",
+        "error: RPC failed; curl 92 HTTP/2 stream 0 was not closed cleanly",
+    ),
+    # git gave nothing more specific: its own summary, not the advice after it
+    (_DENIED + _ADVICE, _DENIED.strip()),
+    ("", "git clone failed without saying why; see the log of the run"),
+])
+def test_the_reason_of_a_git_failure_is_the_line_that_says_why(stderr, reason):
+    assert git_failure_reason(_fail(_CLONE, stderr)) == reason
+
+
+def test_the_reason_of_a_git_failure_carries_no_url_secret():
+    reason = git_failure_reason(_fail(
+        ["git", "-C", "/srv/x", "fetch"],
+        "fatal: unable to access "
+        "'https://bot:ghp_SE@CRET@host/o/r.git?access_token=TOPSECRET': 403\n",
+    ))
+    assert "SE@CRET" not in reason and "CRET@host" not in reason
+    assert "TOPSECRET" not in reason
+    assert "https://***@host/o/r.git?***" in reason and reason.endswith("403")
+
+
+def test_a_git_command_that_hangs_is_named_without_its_command_line():
+    exc = subprocess.TimeoutExpired(
+        ["git", "-C", "/srv/x", "fetch", "https://u:pw@host/r"], 600,
+    )
+    assert git_failure_reason(exc) == "git fetch did not finish within 600 seconds"
+
+
+def test_a_missing_branch_fails_with_gits_words_and_git_still_prints_them(tmp_path, capfd):
+    bare = tmp_path / "r.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+
+    with pytest.raises(subprocess.CalledProcessError) as caught:
+        clone_repo(f"file://{bare}", "20.0", tmp_path / "co", private_key_pem=None,
+                   timeout=60)
+
+    reason = git_failure_reason(caught.value)
+    assert reason == "fatal: Remote branch 20.0 not found in upstream origin"
+    printed = capfd.readouterr().err
+    assert "Cloning into" in printed and reason in printed, "git's full output, as before"
+
+
+def test_git_is_asked_for_untranslated_messages(tmp_path, monkeypatch):
+    """The reason is picked out by git's English markers."""
+    monkeypatch.setenv("LC_ALL", "vi_VN.UTF-8")
+    with patch("src.git_utils.subprocess.run") as run:
+        clone_repo("https://example.invalid/o/r", "17.0", tmp_path / "co",
+                   private_key_pem=None, timeout=5)
+
+    assert run.call_args.kwargs["env"]["LC_ALL"] == "C"
+
+
+def test_an_unreachable_remote_fails_with_gits_words(tmp_path):
+    with pytest.raises(subprocess.CalledProcessError) as caught:
+        clone_repo(f"file://{tmp_path}/nowhere.git", "20.0", tmp_path / "co",
+                   private_key_pem=None, timeout=60)
+
+    reason = git_failure_reason(caught.value)
+    assert reason.startswith("fatal:") and "nowhere.git" in reason
+    assert "does not appear to be a git repository" in reason
+

@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Where the processes the Web UI spawns write their output, and how much of it
-is read back.
+"""Where the output of jobs, clones and backups is written, and how much of it
+is read back. Below the Web UI: the indexer writes clone logs too.
 
 * an indexer job (``spawn_indexer_subcommand``) -> ``<log dir>/osm-job-<job id>.log``;
-* a repository clone (``spawn_cloner``) -> ``<log dir>/osm-clone-<repo id>.log``
-  (one per repository, rewritten by its next clone);
+* a repository clone or fetch -> ``<log dir>/osm-clone-<repo id>.log`` (one per
+  repository, rewritten by its next one, whoever makes it: a cloner the Web UI
+  spawns writes there, ``clone_ops.record_attempt`` does it for an index run
+  or the command line);
 * a backup started from the Operations page -> ``<log dir>/osm-backup-<job uuid>.log``
   (streamed to the admin while it runs).
 
@@ -72,8 +74,18 @@ def job_log_path(job_id: int) -> Path:
 
 
 def clone_log_path(repo_id: int) -> Path:
-    """The log of the last clone of repository *repo_id* (whether or not it exists)."""
+    """The log of the latest clone or fetch of repository *repo_id* (whether or
+    not it exists)."""
     return log_path("clone", repo_id)
+
+
+def is_own_stderr(path: Path) -> bool:
+    """True when this process's stderr already is the file at *path*."""
+    try:
+        mine, theirs = os.fstat(2), os.stat(path)
+    except OSError:
+        return False
+    return (mine.st_dev, mine.st_ino) == (theirs.st_dev, theirs.st_ino)
 
 
 def _retention_seconds() -> float | None:

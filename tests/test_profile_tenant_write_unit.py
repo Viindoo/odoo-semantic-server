@@ -161,9 +161,15 @@ class _Cursor:
             if repo is not None and repo["profile_id"] == params[2]:
                 repo["tenant_id"] = params[0]
                 self.rowcount = 1
+        elif q.startswith("SELECT id, url, branch, local_path FROM repos WHERE profile_id"):
+            self._rows = [
+                (rid, r.get("url", ""), r.get("branch", ""), r.get("local_path"))
+                for rid, r in db.repos.items() if r["profile_id"] == params[0]
+            ]
         elif q.startswith("INSERT INTO repos"):
             rid = db.nid()
-            db.repos[rid] = {"profile_id": params[0], "tenant_id": params[6]}
+            db.repos[rid] = {"profile_id": params[0], "url": params[1], "branch": params[2],
+                             "local_path": params[3], "tenant_id": params[6]}
             self._rows = [(rid,)]
         else:  # pragma: no cover - a new statement must be modelled explicitly
             raise AssertionError(f"unmodelled SQL: {q}")

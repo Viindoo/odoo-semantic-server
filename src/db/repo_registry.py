@@ -2,6 +2,7 @@
 # src/db/repo_registry.py
 """CRUD for profiles + repos in PostgreSQL."""
 import logging
+import os
 import re
 from pathlib import Path
 
@@ -9,6 +10,7 @@ import psycopg2.errors
 
 from src.constants import WEBUI_LIFECYCLE_LOCK_WAIT_SECONDS
 from src.db.exceptions import (
+    CloneDirConflictError,
     ProfileCycleError,
     ProfileIndexedError,
     ProfileInputError,
@@ -21,6 +23,7 @@ from src.db.exceptions import (
     RepoNotFoundError,
 )
 from src.db.pg import PgPool
+from src.git_utils import default_clone_dir
 
 _logger = logging.getLogger(__name__)
 
@@ -174,6 +177,48 @@ class _ProfileMissing:
 
 
 PROFILE_MISSING = _ProfileMissing()
+
+
+def _normal_dir(path: str | None) -> str | None:
+    return os.path.normpath(os.path.expanduser(path)) if path else None
+
+
+def _managed_dir(profile_name: str, url: str) -> str | None:
+    """Where the cloner puts *url* for this profile; None when it names no directory."""
+    try:
+        return _normal_dir(str(default_clone_dir(profile_name, url)))
+    except ValueError:
+        return None
+
+
+def _refuse_shared_clone_dir(
+    cur, *, profile_id: int, profile_name: str, url: str, branch: str,
+    directory: str, repo_id: int | None = None,
+) -> None:
+    """A profile holds one repository per clone directory.
+
+    *directory* is the checkout the repo (*url*, *branch*) is about to use.
+    Another repo of the profile uses it when it is that repo's ``local_path``
+    or where the cloner puts that repo.
+    A row with the same (url, branch) is left to the UNIQUE constraint;
+    *repo_id* is the row being edited.
+
+    The caller holds the profile row ``FOR NO KEY UPDATE``, so two writers of
+    one profile cannot both pass.
+
+    Raises:
+        CloneDirConflictError: naming the repo that uses the directory.
+    """
+    wanted = _normal_dir(directory)
+    cur.execute(
+        "SELECT id, url, branch, local_path FROM repos WHERE profile_id = %s ORDER BY id",
+        (profile_id,),
+    )
+    for other_id, other_url, other_branch, other_path in cur.fetchall():
+        if other_id == repo_id or (other_url, other_branch) == (url, branch):
+            continue
+        if wanted in (_normal_dir(other_path), _managed_dir(profile_name, other_url)):
+            raise CloneDirConflictError(other_url, other_branch)
 
 
 class RepoStore:
@@ -533,7 +578,7 @@ class RepoStore:
 
         Check and UPDATE run in ONE transaction with the profile row locked
         ``FOR SHARE`` (lock order profile -> repo, the same as
-        :meth:`set_profile_tenant` and :meth:`add_repo`), so a concurrent
+        :meth:`set_profile_tenant`, :meth:`add_repo` and :meth:`update_repo`), so a concurrent
         tenant change of the profile cannot commit between the check and the
         write and leave the repo on the old tenant (``repo_tenant_mismatch``).
         """
@@ -1028,13 +1073,23 @@ class RepoStore:
 
         Returns:
             Integer id of the newly inserted repo row.
+
+        Raises:
+            ProfileNotFoundError, ProfileVisibilityError: see above.
+            CloneDirConflictError: another repo of the profile uses the clone
+                directory (:func:`_refuse_shared_clone_dir`).
+            psycopg2.errors.UniqueViolation: (url, branch) is already registered
+                in the profile.
         """
         with self._pool.checkout() as conn:
             conn.autocommit = False
             try:
                 with conn.cursor() as cur:
+                    # NO KEY UPDATE: blocks a tenant change (FOR UPDATE) and
+                    # serializes the writers of this profile's repos.
                     cur.execute(
-                        "SELECT tenant_id, name FROM profiles WHERE id = %s FOR SHARE",
+                        "SELECT tenant_id, name FROM profiles WHERE id = %s"
+                        " FOR NO KEY UPDATE",
                         (profile_id,),
                     )
                     prow = cur.fetchone()
@@ -1047,6 +1102,10 @@ class RepoStore:
                             f" {profile_name!r} tenant {profile_tenant!r}; a repo's"
                             " tenant follows its profile"
                         )
+                    _refuse_shared_clone_dir(
+                        cur, profile_id=profile_id, profile_name=profile_name,
+                        url=url, branch=branch, directory=local_path,
+                    )
                     cur.execute(
                         "INSERT INTO repos (profile_id, url, branch, local_path,"
                         " ssh_key_id, clone_status, tenant_id) "
@@ -1360,6 +1419,8 @@ class RepoStore:
         Raises:
             RepoNotFoundError: if repo_id does not exist.
             RepoConflictError: if the new (url, branch, profile_id) would violate UNIQUE constraint.
+            CloneDirConflictError: the new url would be cloned into a directory
+                another repo of the profile uses.
         """
         # Verify repo exists and fetch current values for conflict-check
         existing = self.get_repo_by_id(repo_id)
@@ -1423,9 +1484,33 @@ class RepoStore:
         params.append(repo_id)
         sql = f"UPDATE repos SET {', '.join(set_parts)} WHERE id = %s"
 
+        url_changes = url is not None and url != existing["url"]
         try:
             with self._pool.checkout() as conn:
-                self._pool.execute(conn, sql, tuple(params))
+                if not url_changes:
+                    self._pool.execute(conn, sql, tuple(params))
+                else:
+                    # A new url is a new clone directory: check and UPDATE in
+                    # one transaction, with the profile row locked as add_repo does.
+                    conn.autocommit = False
+                    try:
+                        with conn.cursor() as cur:
+                            cur.execute(
+                                "SELECT name FROM profiles WHERE id = %s FOR NO KEY UPDATE",
+                                (profile_id,),
+                            )
+                            (profile_name,) = cur.fetchone()
+                            _refuse_shared_clone_dir(
+                                cur, profile_id=profile_id, profile_name=profile_name,
+                                url=url, branch=effective_branch, repo_id=repo_id,
+                                directory=str(default_clone_dir(profile_name, url)),
+                            )
+                        self._pool.execute(conn, sql, tuple(params))  # commits
+                    except BaseException:
+                        conn.rollback()
+                        raise
+                    finally:
+                        conn.autocommit = True
         except psycopg2.errors.UniqueViolation as e:
             # Safety net for TOCTOU race: pre-check can pass while a concurrent
             # UPDATE commits the same (url, branch, profile_id) between our SELECT

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Which index run, if any, is indexing a profile right now, and whether it
-covers a given repository.
+covers a given repository; whether a git operation on a repository would make a
+new run skip it (:func:`repo_in_git_operation`); and each repository's checkout
+as the pages show it (:func:`checkout_states`).
 
 An index run of profile P holds P's advisory lock (``pipeline._indexer_lock``),
 whoever started it: a Web UI job, the CLI or the nightly reindex unit. A Web
@@ -85,18 +87,22 @@ def _newest_job(jobs: list[dict], labels: tuple[str, ...], *, running_only: bool
     return None
 
 
-def profile_runs(conn, profile_names, unfinished_jobs: list[dict]) -> dict[str, ProfileRun]:
+def profile_runs(
+    conn, profile_names, unfinished_jobs: list[dict], *, holders: dict | None = None,
+) -> dict[str, ProfileRun]:
     """The run in progress for each of *profile_names* (absent: none).
 
     *unfinished_jobs* are the live job rows, newest first, after the sweep
     (:meth:`JobStore.list_unfinished_jobs`); *conn* is an autocommit
-    connection used to read ``pg_locks``."""
+    connection used to read ``pg_locks``. *holders* is an
+    ``advisory_lock_holders`` answer that already covers the profiles' locks."""
     from src.db.pg import advisory_lock_holders  # noqa: PLC0415
     from src.indexer.pipeline import _profile_lock_id  # noqa: PLC0415
 
     names = list(dict.fromkeys(profile_names))
     lock_of = {name: _profile_lock_id(name) for name in names}
-    holders = advisory_lock_holders(conn, lock_of.values())
+    if holders is None:
+        holders = advisory_lock_holders(conn, lock_of.values())
     runs: dict[str, ProfileRun] = {}
     for name in names:
         labels = (name, ALL_PROFILES_LABEL)
@@ -126,6 +132,49 @@ def profile_runs(conn, profile_names, unfinished_jobs: list[dict]) -> dict[str, 
     return runs
 
 
+def repos_in_git_operation(repos: list[dict]) -> set[int]:
+    """The ids of *repos* whose git lock is held right now.
+
+    A clone, fetch or removal holds the per-repo advisory lock
+    (``clone_ops.repo_lock_id``), and an index run skips a repo it finds
+    locked. ``repos.clone_status`` is not read: a cloner that died leaves
+    'pending' behind and holds nothing.
+    """
+    from src.clone_ops import repo_lock_id  # noqa: PLC0415
+    from src.db.pg import advisory_lock_holders, get_pool  # noqa: PLC0415
+
+    if not repos:
+        return set()
+    lock_of = {r["id"]: repo_lock_id(r["id"]) for r in repos}
+    with get_pool().checkout() as conn:
+        held = advisory_lock_holders(conn, lock_of.values())
+    return {repo_id for repo_id, lock in lock_of.items() if lock in held}
+
+
+def repo_in_git_operation(repos: list[dict]) -> dict | None:
+    """The first of *repos* whose git lock is held right now, or None."""
+    busy = repos_in_git_operation(repos)
+    return next((r for r in repos if r["id"] in busy), None)
+
+
+def checkout_states(repos: list[dict], busy: set[int] | None = None) -> dict[int, str]:
+    """``present`` / ``missing`` / ``unavailable`` / ``cloning`` per repo id:
+    ``clone_ops.checkout_state``, and ``cloning`` while a git operation holds
+    the repo's lock. The rows need ``id``, ``local_path``, ``clone_status``.
+
+    *busy* is :func:`repos_in_git_operation`'s answer when the caller already
+    has it (:func:`current_profile_runs`)."""
+    from src import clone_ops  # noqa: PLC0415
+
+    if busy is None:
+        busy = repos_in_git_operation(repos)
+    return {
+        r["id"]: clone_ops.CHECKOUT_CLONING if r["id"] in busy
+        else clone_ops.checkout_state(r.get("local_path"), r.get("clone_status"))
+        for r in repos
+    }
+
+
 def repo_created_at(conn, repo_ids) -> dict[int, datetime]:
     """``repos.created_at`` as an aware instant, per repo id.
 
@@ -142,16 +191,29 @@ def repo_created_at(conn, repo_ids) -> dict[int, datetime]:
         return {int(rid): created for rid, created in cur.fetchall() if created is not None}
 
 
-def current_profile_runs(profile_names, repo_ids=(), *, found: str):
-    """Sweep dead jobs, then return ``(runs, created)``: the run in progress
-    per profile (:func:`profile_runs`) and the creation instant per repo id
-    (:func:`repo_created_at`). *found* is the sweep's location text."""
-    from src.db.pg import get_pool, job_store  # noqa: PLC0415
+def current_profile_runs(profile_names, repo_ids=(), *, found: str, git_repos=()):
+    """Sweep dead jobs, then return ``(runs, created, busy)``: the run in
+    progress per profile (:func:`profile_runs`), the creation instant per repo
+    id (:func:`repo_created_at`) and the ids of *git_repos* (rows) a git
+    operation holds. *found* is the sweep's location text.
+
+    The profile locks and the repo locks are read in ONE ``pg_locks`` snapshot:
+    a run holds its profile's lock whenever it holds a repo's, so no repo is
+    busy because of a run that *runs* does not carry."""
+    from src.clone_ops import repo_lock_id  # noqa: PLC0415
+    from src.db.pg import advisory_lock_holders, get_pool, job_store  # noqa: PLC0415
+    from src.indexer.pipeline import _profile_lock_id  # noqa: PLC0415
 
     store = job_store()
     store.mark_dead_jobs(found=found)
     jobs = store.list_unfinished_jobs()
+    repo_lock_of = {r["id"]: repo_lock_id(r["id"]) for r in git_repos}
     with get_pool().checkout() as conn:
-        runs = profile_runs(conn, profile_names, jobs)
+        holders = advisory_lock_holders(
+            conn,
+            [*(_profile_lock_id(name) for name in profile_names), *repo_lock_of.values()],
+        )
+        runs = profile_runs(conn, profile_names, jobs, holders=holders)
         created = repo_created_at(conn, repo_ids) if runs else {}
-    return runs, created
+    busy = {repo_id for repo_id, lock in repo_lock_of.items() if lock in holders}
+    return runs, created, busy

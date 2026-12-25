@@ -59,8 +59,7 @@ Astro :4321
   ├── src/layouts/AdminLayout.astro    (sidebar, topbar, nav)
   ├── src/layouts/BaseLayout.astro     (HTML shell, Tailwind)
   ├── src/components/StatsCard.astro   (stat card UI)
-  ├── src/components/RepoTable.astro   (repo CRUD table)
-  └── src/components/JobStatus.astro   (job badge + auto-poll)
+  └── src/components/repos/*.tsx       (Profiles & Repositories page parts)
 ```
 
 ---

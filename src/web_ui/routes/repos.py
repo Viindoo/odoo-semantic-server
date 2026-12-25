@@ -6,9 +6,10 @@ B3 split: the ~15 endpoints that used to live here are now grouped into three
 sibling sub-routers, each mounted under this module's ``/api/repos`` prefix:
 
 - ``repos_profiles`` — profile CRUD (list/create/set-parent/update/delete).
-- ``repos_crud``     — repo CRUD + ssh-keys-list + core-symbol-counts.
-- ``repos_indexing`` — clone + index triggers (clone-all/clone-status/index/
-  reset-embed/index-all).
+- ``repos_crud``     - repo CRUD (single and batch add) + ssh-keys-list +
+  core-symbol-counts.
+- ``repos_indexing`` - clone + index triggers (clone-all/clone-status/index of
+  a repo or a profile/reset-embed/index-all).
 
 Path strings, status codes, dependencies and behaviour are byte-identical to
 the pre-split routes. ``app.include_router(repos.router)`` is unchanged: this

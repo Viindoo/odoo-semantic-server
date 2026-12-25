@@ -48,6 +48,7 @@ import pytest
 from src.constants import GLOBAL_PROFILE
 from src.db.migrate import _vector_extension_available, run_migrations
 from src.db.pg import job_store, repo_store
+from src.git_utils import default_clone_dir
 from src.indexer.embedder import FakeEmbedder
 from src.indexer.pipeline import index_all
 from tests._lifecycle_repo import (
@@ -93,8 +94,8 @@ def _profile_id(name: str) -> int:
 
 
 def _register_missing_checkout(profile: str, parent: Path, name: str) -> int:
-    """A registered repo whose clone directory does not exist (repo 388: its
-    Web UI clone failed, ``clone_status='error'``, so the run retries it)."""
+    """A repo registered by path whose directory does not exist: the run
+    reports it unavailable and clones nothing there."""
     store = repo_store()
     existing = {p["name"] for p in store.list_profiles()}
     pid = _profile_id(profile) if profile in existing else store.add_profile(
@@ -406,7 +407,9 @@ def test_a_failed_first_clone_is_healed_by_the_next_run(
     upstream.commit("add theme_x")
     store = repo_store()
     pid = store.add_profile("themes_99", V, shared=True)
-    rid = store.add_repo(pid, upstream.url, V, str(tmp_path / "not_cloned_yet"))
+    # as a registration records it: the run clones OSM's own directories only
+    rid = store.add_repo(pid, upstream.url, V,
+                         str(default_clone_dir("themes_99", upstream.url)))
     store.set_clone_status(rid, "error", error_msg="Remote branch 99.0 not found")
 
     first = run(pg, "themes_99")

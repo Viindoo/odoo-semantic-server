@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Integration tests for src.db.repo_registry CRUD."""
+from unittest import mock
+
 import pytest
 
 from src.db.migrate import run_migrations
@@ -465,3 +467,83 @@ def test_scope_fingerprint_moves_with_every_scope_relevant_change(migrated_pg):
     store.add_profile("test_fp_new_99", "99.0", shared=True)
     seen.append(store.scope_fingerprint())
     assert len(set(seen)) == 4, seen
+
+
+def test_one_checkout_directory_holds_one_repo_of_a_profile(migrated_pg):
+    """Every registration path: a second row on a directory is refused, however
+    the path is spelled; a row registered by path elsewhere is accepted even
+    when its url ends in the same name, and another profile may use the path."""
+    from src.db.exceptions import CloneDirConflictError
+
+    first = repo_store().add_profile("p1", "17.0", shared=True)
+    other = repo_store().add_profile("p2", "17.0", shared=True)
+    repo_store().add_repo(first, "github.com/a/addons", "17.0", "/tmp/co/addons")
+
+    with pytest.raises(CloneDirConflictError) as caught:
+        repo_store().add_repo(first, "github.com/b/other", "17.0", "/tmp/co/x/../addons/")
+    assert (caught.value.url, caught.value.branch) == ("github.com/a/addons", "17.0")
+
+    repo_store().add_repo(first, "github.com/b/addons", "17.0", "/tmp/co/addons_b")
+    repo_store().add_repo(other, "github.com/a/addons", "17.0", "/tmp/co/addons")
+    assert len(repo_store().list_repos()) == 3
+
+
+def test_a_repo_is_registered_by_path_with_an_unwritable_home(
+    migrated_pg, tmp_path, monkeypatch,
+):
+    """apply-preset run by an account without a usable HOME writes nothing there."""
+    closed = tmp_path / "closed"
+    closed.mkdir(mode=0o500)
+    monkeypatch.setenv("HOME", str(closed / "home"))
+    pid = repo_store().add_profile("p1", "17.0", shared=True)
+
+    repo_store().add_repo(pid, "github.com/a/addons", "17.0", str(tmp_path / "a"))
+    repo_store().add_repo(pid, "github.com/b/other", "17.0", str(tmp_path / "b"))
+
+    assert len(repo_store().list_repos()) == 2
+    assert list(closed.iterdir()) == []
+
+
+def test_two_concurrent_adds_cannot_take_one_clone_directory(migrated_pg):
+    """The check and the insert are serialized per profile."""
+    import threading
+
+    from src.db.exceptions import CloneDirConflictError
+
+    pid = repo_store().add_profile("p1", "17.0", shared=True)
+    store = repo_store()
+    barrier = threading.Barrier(2)
+    outcomes: list[str] = []
+
+    def add(url: str) -> None:
+        barrier.wait(timeout=30)
+        try:
+            store.add_repo(pid, url, "17.0", "/tmp/co/raced")
+            outcomes.append("added")
+        except CloneDirConflictError:
+            outcomes.append("refused")
+
+    from src.db import repo_registry
+
+    real_check = repo_registry._refuse_shared_clone_dir
+    both_checked = threading.Barrier(2)
+
+    def check_then_wait(cur, **kwargs):
+        real_check(cur, **kwargs)
+        # Hold the transaction open until the other writer has checked too, or
+        # until it is clear it cannot (it waits for the profile row lock).
+        try:
+            both_checked.wait(timeout=2)
+        except threading.BrokenBarrierError:
+            pass
+
+    with mock.patch.object(repo_registry, "_refuse_shared_clone_dir", check_then_wait):
+        threads = [threading.Thread(target=add, args=(u,))
+                   for u in ("github.com/a/raced", "github.com/b/raced")]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=60)
+
+    assert sorted(outcomes) == ["added", "refused"]
+

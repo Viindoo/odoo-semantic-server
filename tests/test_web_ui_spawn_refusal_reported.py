@@ -78,6 +78,9 @@ async def test_index_all_reports_a_refused_spawn(refuse, monkeypatch):
         def list_profiles(self):
             return [{"name": "p"}]
 
+        def list_repos(self):
+            return []
+
     class _Pool:
         @contextmanager
         def checkout(self):

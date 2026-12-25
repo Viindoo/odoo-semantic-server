@@ -11,8 +11,8 @@ import sys
 import threading
 from datetime import UTC, datetime
 
+from src import job_logs
 from src.db.pg import job_store
-from src.web_ui.helpers import job_logs
 
 _logger = logging.getLogger(__name__)
 
@@ -28,7 +28,7 @@ def spawn_indexer_subcommand(
     job log records each step (which repository, fetch, incremental plan,
     per-repo result) and an admin can tell what a running job is doing.
     Subprocess stdout+stderr go to the job log
-    (:func:`src.web_ui.helpers.job_logs.job_log_path`), a persistent data
+    (:func:`src.job_logs.job_log_path`), a persistent data
     directory readable on the host and through ``GET /api/jobs/{id}/status``;
     logs older than the retention are deleted first.
 
@@ -105,7 +105,7 @@ def spawn_indexer_subcommand(
 def spawn_cloner(repo_id: int) -> None:
     """Spawn ``python -m src.cloner --repo-id N`` detached, its stdout + stderr
     in the repository's clone log
-    (:func:`src.web_ui.helpers.job_logs.clone_log_path`; same directory,
+    (:func:`src.job_logs.clone_log_path`; same directory,
     permissions and retention as the job logs, readable by admins through
     ``GET /api/repos/repos/{id}/clone-status``). The cloner records its own
     outcome on the repo row (``clone_status`` / ``clone_error_msg``).

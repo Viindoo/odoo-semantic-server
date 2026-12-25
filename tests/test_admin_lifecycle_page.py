@@ -96,7 +96,11 @@ def page_cache(monkeypatch):
 def admin(monkeypatch):
     """Toggle what the DB-sourced admin check answers; record its calls."""
     import src.web_ui.auth as auth_mod
+    from src.web_ui.app import create_app
 
+    # Imports every route module before the patch: a module first imported under
+    # it would keep the fake admin check for the rest of the session.
+    create_app()
     state = {"is_admin": True, "calls": 0}
 
     def fake_is_admin_session(request):

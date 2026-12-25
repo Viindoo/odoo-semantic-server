@@ -94,7 +94,7 @@ class TestKnownHostsPinning:
         target = tmp_path / "out"
         captured_gsc: list[str] = []
 
-        def fake_run(cmd, env=None, check=True, timeout=600):
+        def fake_run(cmd, env=None, check=True, timeout=600, stderr=None):
             gsc = (env or {}).get("GIT_SSH_COMMAND", "")
             captured_gsc.append(gsc)
             from unittest.mock import MagicMock
@@ -153,7 +153,7 @@ class TestKnownHostsPinning:
         captured_gsc: list[str] = []
         captured_kh_path: list[Path] = []
 
-        def fake_run(cmd, env=None, check=True, timeout=600):
+        def fake_run(cmd, env=None, check=True, timeout=600, stderr=None):
             gsc = (env or {}).get("GIT_SSH_COMMAND", "")
             captured_gsc.append(gsc)
             # Extract UserKnownHostsFile path from GIT_SSH_COMMAND
@@ -244,7 +244,7 @@ class TestRefreshRepo:
 
         original_run = subprocess.run
 
-        def fake_run(cmd, env=None, check=True, timeout=600):
+        def fake_run(cmd, env=None, check=True, timeout=600, stderr=None):
             gsc = (env or {}).get("GIT_SSH_COMMAND", "")
             if gsc:
                 captured_gsc.append(gsc)

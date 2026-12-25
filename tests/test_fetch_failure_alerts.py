@@ -69,8 +69,9 @@ def test_a_fetch_that_cannot_reach_its_remote_returns_the_cause(tmp_path):
     shutil.rmtree(bare)  # the remote is unreachable (DNS, host down, repo gone)
     cause = refresh_before_scan(_repo(clone))
 
-    assert cause and "CalledProcessError" in cause
+    assert cause and cause.startswith("fatal:"), cause  # git's words
     assert "origin" in cause or "repository" in cause, cause
+    assert "exit status" not in cause and "Command" not in cause, cause
 
 
 def test_the_cause_names_git_s_reason_and_never_a_url_credential():
@@ -267,3 +268,21 @@ def test_every_remote_unreachable_alerts_on_the_first_night(pg, tmp_path):
     night = run(pg, "outage_99")["lifecycle"]
     assert [o.split(":")[0] for o in night["outages"]] == ["fetch_outage"]
     assert night["needs_attention"] is True
+
+
+def test_a_failed_pre_scan_fetch_is_the_repos_latest_clone_log(tmp_path, monkeypatch):
+    """The row's log must not keep an older attempt once a fetch failed."""
+    from src import job_logs
+
+    monkeypatch.setenv("INDEXER_JOB_LOG_DIR", str(tmp_path / "logs"))
+    clone, bare = _clone_with_origin(tmp_path)
+    with job_logs.open_clone_log(7) as old:
+        old.write(b"an older attempt\n")
+    shutil.rmtree(bare)
+
+    cause = refresh_before_scan(_repo(clone))
+
+    log = job_logs.read_clone_log_tail(7)["tail"]
+    assert "older attempt" not in log
+    assert "git fetch of" in log and log.rstrip().endswith(f"failed: {cause}")
+

@@ -266,7 +266,9 @@ trên host mới khác host cũ:
 
 ```bash
 # Auto-clone repos: re-clone tự tính lại default_clone_dir theo $HOME mới + ghi local_path.
-curl -X POST localhost:8003/api/repos/repos/<id>/clone   # cho từng repo, hoặc clone-all
+# Chạy cho từng repo ("clone all" bỏ qua repo có local_path nằm ngoài thư mục clone hiện tại
+# hoặc đã ở trạng thái cloned).
+python -m src.cloner --repo-id <id>   # cùng user + env (FERNET_KEY) như service
 
 # Manual repos (admin tự nhập path) — cập nhật trực tiếp tới checkout mới:
 psql -U odoo_semantic -c "UPDATE repos SET local_path = '/new/path/to/<repo>' WHERE id = <id>;"

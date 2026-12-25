@@ -14,10 +14,12 @@ Scan-truth helpers (ADR-0056): ``list_tracked_manifests`` (the git-tracked
 manifest set, submodules included), ``removing_commit`` (evidence for a
 retired module) and ``head_matches_remote_branch`` (scan trust).
 """
+import contextlib
 import logging
 import os
 import re
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
@@ -55,6 +57,10 @@ def _resolved_clone_timeout() -> int:
         return TIMEOUT_GIT_CLONE
 
 _SSH_URL_RE = re.compile(r"^(git@|ssh://)")
+# git@host:path (scp form); the host may be a bracketed IPv6 address.
+_SCP_URL_RE = re.compile(r"^git@(\[[0-9A-Fa-f:.]+\]|[^/:@\[\]]+):(.+)$")
+_REGISTRABLE_SCHEMES = ("https://", "http://", "ssh://")
+_UNUSABLE_CLONE_NAMES = (".", "..")
 
 # ---------------------------------------------------------------------------
 # Pre-pinned SSH host keys for common forges (ADR-0035 D3).
@@ -114,41 +120,91 @@ def is_ssh_url(url: str) -> bool:
     return bool(_SSH_URL_RE.match(url.strip()))
 
 
-def _clones_base_dir() -> Path:
-    """Base directory for auto-cloned repos. Configurable via odoo-semantic.conf."""
-    # Default: ~/.local/share/odoo-semantic-mcp/clones/
-    # If src.config exposes a [clones] base_dir reader, use it; else fall back to default.
-    base = Path.home() / ".local" / "share" / "odoo-semantic-mcp" / "clones"
-    base.mkdir(parents=True, exist_ok=True)
-    return base
+def repo_url_problem(url: str) -> str | None:
+    """Why the Web API refuses to register *url*, or None for a URL it registers.
 
+    Registered: ``https://host/path``, ``http://host/path``,
+    ``ssh://[user@]host/path`` and ``git@host:path``, without spaces or control
+    characters, whose last path segment (minus ``.git``) names a directory the
+    clone can live in. Everything else - a local path, ``file://``, another
+    remote helper, a string git would read as an option - is refused.
 
-def default_clone_dir(profile_name: str, url: str) -> Path:
-    """Compute the default target dir for an auto-cloned repo.
-
-    Format: <base>/<profile>/<repo_slug>/
-    Where repo_slug = stem of URL path with .git stripped (e.g. 'odoo' from 'odoo/odoo.git').
+    *url* is judged as given: callers strip it first. CLI registration of a
+    checkout by path does not use this rule.
     """
+    if any(c.isspace() or not c.isprintable() for c in url):
+        return "Repository URL must not contain spaces or control characters."
+    scp = _SCP_URL_RE.match(url)
+    if scp:
+        host = authority = scp.group(1)
+    elif url.startswith(_REGISTRABLE_SCHEMES):
+        try:
+            parsed = urlparse(url)
+            host = parsed.hostname or ""
+            _ = parsed.port  # raises ValueError for a port that is not a number
+        except ValueError:
+            return "Repository URL is not a valid URL."
+        authority = parsed.netloc
+    else:
+        return (
+            "Repository URL must be https://host/path, http://host/path, "
+            "ssh://[user@]host/path or git@host:path."
+        )
+    # A host or user starting with "-" would reach ssh as an option.
+    if not host or host.startswith("-") or authority.startswith("-"):
+        return "Repository URL needs a host."
+    name = _clone_name(url)  # empty when the URL has no path
+    if not name or name in _UNUSABLE_CLONE_NAMES:
+        return "Repository URL must end in a repository name."
+    return None
+
+
+def _clone_name(url: str) -> str:
+    """The last path segment of *url* without ``.git``: the clone directory's name."""
     # Parse URL to strip query and fragment
     cleaned = url.strip()
     parsed = urlparse(cleaned)
     if parsed.scheme:
-        # https://, ssh://, file:// etc. — urlparse strips query/fragment
+        # https://, ssh://, file:// etc. - urlparse strips query/fragment
         path = parsed.path
     else:
-        # SCP-style SSH (git@host:org/repo.git) — urlparse returns empty scheme
+        # SCP-style SSH (git@host:org/repo.git) - urlparse returns empty scheme
         # Manually strip query and fragment
         path = cleaned.split("?", 1)[0].split("#", 1)[0]
 
-    # Derive slug from cleaned path
-    # SSH: git@github.com:org/repo.git → 'repo'
-    # ssh://git@host/path/repo.git → 'repo'
+    # SSH: git@github.com:org/repo.git -> 'repo'
+    # ssh://git@host/path/repo.git -> 'repo'
     # https://...: same logic
     name = path.rstrip("/").split("/")[-1].split(":")[-1]
-    slug = name[:-4] if name.endswith(".git") else name
-    if not slug:
-        slug = "repo"
-    return _clones_base_dir() / profile_name / slug
+    return name[:-4] if name.endswith(".git") else name
+
+
+def clones_base_dir() -> Path:
+    """Base directory for auto-cloned repos. Configurable via odoo-semantic.conf.
+
+    Not created here: :func:`clone_repo` creates what it writes into.
+    """
+    # Default: ~/.local/share/odoo-semantic-mcp/clones/
+    # If src.config exposes a [clones] base_dir reader, use it; else fall back to default.
+    return Path.home() / ".local" / "share" / "odoo-semantic-mcp" / "clones"
+
+
+def default_clone_dir(profile_name: str, url: str) -> Path:
+    """Compute the default target dir for an auto-cloned repo (nothing is created).
+
+    Format: <base>/<profile>/<repo_slug>/
+    Where repo_slug = stem of URL path with .git stripped (e.g. 'odoo' from 'odoo/odoo.git'),
+    or 'repo' when the path names none.
+
+    Raises:
+        ValueError: the slug is "." or ".." (the directory would be the profile
+            directory or the clones base, not one repository's), or *url* cannot
+            be parsed.
+    """
+    slug = _clone_name(url) or "repo"
+    if slug in _UNUSABLE_CLONE_NAMES:
+        raise ValueError(f"repository URL {url!r} does not name a clone directory")
+    return clones_base_dir() / profile_name / slug
 
 
 def _known_hosts_path() -> Path:
@@ -169,6 +225,90 @@ def _known_hosts_path() -> Path:
     kh.write_text(PINNED_KNOWN_HOSTS, encoding="utf-8")
     kh.chmod(0o644)
     return kh
+
+
+def _run_git(cmd: list[str], *, env: dict, timeout: float) -> None:
+    """Run a git command that makes or updates a checkout.
+
+    Git's stderr ends up where it would without this (this process's stderr)
+    and is also kept: on failure it is on the raised error (``.stderr``), where
+    :func:`git_failure_reason` reads git's reason. It is collected in a file,
+    not a pipe, so a helper process that outlives git cannot hold the call.
+    Messages are asked for untranslated, so the reason can be picked out.
+    """
+    with tempfile.TemporaryFile() as captured:
+
+        def said() -> bytes:
+            captured.seek(0)
+            return captured.read()
+
+        try:
+            subprocess.run(
+                cmd, env={**env, "LC_ALL": "C"}, check=True, timeout=timeout, stderr=captured,
+            )
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            exc.stderr = said()
+            raise
+        finally:
+            _to_stderr(said())
+
+
+def _to_stderr(data: bytes) -> None:
+    """Write *data* to file descriptor 2, where a child process writes."""
+    with contextlib.suppress(OSError, ValueError):
+        sys.stderr.flush()
+    with contextlib.suppress(OSError):  # a closed stderr loses the copy only
+        while data:
+            data = data[os.write(2, data):]
+
+
+# Lines git prints around its reason, never the reason itself.
+_GIT_BOILERPLATE = (
+    "Cloning into ", "Please make sure you have the correct access rights",
+    "and the repository exists.", "warning:", "hint:",
+    "Use '--' to separate paths", "'git <command>",
+)
+# Says nothing about why when ssh or the server already did.
+_GIT_GENERIC = "fatal: Could not read from remote repository."
+
+
+def redact_url_secrets(text: str) -> str:
+    """*text* without what a URL can carry that is secret: its user info and
+    its query string."""
+    text = re.sub(r"(://)[^/\s'\"]*@", r"\1***@", text)
+    return re.sub(r"(://[^\s'\"?]*)\?[^\s'\"]*", r"\1?***", text)
+
+
+def git_failure_reason(exc: subprocess.CalledProcessError | subprocess.TimeoutExpired) -> str:
+    """One line saying why a git command failed, in git's (or ssh's) own words:
+    no exit status, no command line, no URL credential.
+
+    The first ``fatal:`` / ``error:`` line that is not boilerplate, else the
+    last other line (ssh prints ``Permission denied (publickey).`` bare).
+    """
+    cmd = [str(part) for part in exc.cmd] if isinstance(exc.cmd, (list, tuple)) else []
+    verb = cmd[3] if cmd[1:2] == ["-C"] else (cmd[1] if len(cmd) > 1 else "")
+    command = f"git {verb}".strip()
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return f"{command} did not finish within {exc.timeout:g} seconds"
+    stderr = exc.stderr or b""
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode("utf-8", "replace")
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    said = [
+        line for line in lines
+        if not line.startswith(_GIT_BOILERPLATE) and line != _GIT_GENERIC
+    ]
+    if said:
+        reason = next(
+            (line for line in said if line.startswith(("fatal:", "error:", "ERROR:"))),
+            said[-1],
+        )
+    elif _GIT_GENERIC in lines:
+        reason = _GIT_GENERIC
+    else:
+        reason = f"{command} failed without saying why; see the log of the run"
+    return redact_url_secrets(" ".join(reason.split()))
 
 
 def clone_repo(
@@ -225,8 +365,11 @@ def clone_repo(
             )
 
         # D5: full clone, no --depth=1
-        cmd = ["git", "clone", "--branch", branch, "--single-branch", url, str(target_dir)]
-        subprocess.run(cmd, env=env, check=True, timeout=timeout)
+        cmd = [
+            "git", "clone", "--branch", branch, "--single-branch",
+            "--", url, str(target_dir),  # "--": the url is never read as an option
+        ]
+        _run_git(cmd, env=env, timeout=timeout)
     finally:
         if tmp_path is not None:
             try:
@@ -317,7 +460,7 @@ def refresh_repo(
 
         # Step 1: fetch all refs from remote (network op — may take time on large repos).
         fetch_cmd = ["git", "-C", repo_str, "fetch", "--prune", "origin"]
-        subprocess.run(fetch_cmd, env=env, check=True, timeout=timeout)
+        _run_git(fetch_cmd, env=env, timeout=timeout)
 
         # Step 2: hard-reset to the fetched branch tip.
         # reset --hard is safe here: the clone is a read-only mirror; nobody
@@ -327,7 +470,7 @@ def refresh_repo(
             "reset", "--hard", f"origin/{branch}",
         ]
         # reset --hard is local (no network) — use TIMEOUT_GIT_DIFF as a tight bound.
-        subprocess.run(reset_cmd, env=env, check=True, timeout=TIMEOUT_GIT_DIFF)
+        _run_git(reset_cmd, env=env, timeout=TIMEOUT_GIT_DIFF)
 
     finally:
         if tmp_path is not None:

@@ -1,46 +1,41 @@
 ---
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Operations page — index-core, seed-patterns, apply-preset, jobs, migrations
+// Jobs & Operations: health strip, job history, then the maintenance actions.
 import AdminLayout from '../../layouts/AdminLayout.astro';
 import { FASTAPI_BASE } from '../../lib/fastapi';
 
 const cookieHeader = Astro.request.headers.get('cookie') ?? '';
 
-let presets: string[] = [];
-try {
-  const res = await fetch(`${FASTAPI_BASE}/api/operations/presets`, {
-    headers: { cookie: cookieHeader },
-  });
-  if (res.ok) {
-    const d = await res.json();
-    presets = Object.keys(d.presets ?? {});
-  }
-} catch {
-  // non-blocking — presets dropdown just stays empty
-}
-
-// W3 A: diagnose endpoint
-type DiagnoseCheck = { name: string; status: 'ok' | 'error' | 'skipped'; detail: string };
-let diagnoseData: { checks: DiagnoseCheck[]; overall: string } | null = null;
+// Diagnostics: 503 carries the same body as 200 (a check failed). Rendered by
+// the page script, the same path the re-check control uses.
+let initialDiagnose: unknown = null;
 try {
   const dres = await fetch(`${FASTAPI_BASE}/api/operations/diagnose`, {
     headers: { cookie: cookieHeader },
   });
   if (dres.ok || dres.status === 503) {
-    diagnoseData = await dres.json();
+    initialDiagnose = await dres.json();
   }
 } catch {
-  // non-blocking — card shows as unavailable
+  // non-blocking: the strip reports diagnostics as unavailable
 }
 
-// M9 W-UO: fetch applied migrations for SSR display
+// Applied migrations, summarised as count + most recently applied.
 const migrationsRes = await fetch(`${FASTAPI_BASE}/api/admin/migrations`, {
   headers: { cookie: cookieHeader },
 }).catch(() => null);
 const migrationsData: { migrations: { id: string; applied_at: string | null }[]; count: number } =
   migrationsRes?.ok ? await migrationsRes.json() : { migrations: [], count: 0 };
+const latestMigration = [...migrationsData.migrations]
+  .sort((a, b) =>
+    (a.applied_at ?? '').localeCompare(b.applied_at ?? '') || a.id.localeCompare(b.id))
+  .at(-1);
+const migrationsSummary = latestMigration
+  ? `${migrationsData.count} applied, latest ${latestMigration.id}` +
+    (latestMigration.applied_at ? ` (${latestMigration.applied_at.slice(0, 10)})` : '')
+  : `${migrationsData.count} applied`;
 
-// W4 B: fetch version list for dropdowns (data-driven, non-blocking)
+// Version list for the dropdowns (data-driven, non-blocking)
 let odooVersions: string[] = [];
 try {
   const vres = await fetch(`${FASTAPI_BASE}/api/versions`, {
@@ -51,12 +46,12 @@ try {
     odooVersions = Array.isArray(vd.versions) ? (vd.versions as string[]) : [];
   }
 } catch {
-  // non-blocking — dropdowns fall back to empty (user can still type)
+  // non-blocking: dropdowns fall back to empty (user can still type)
 }
 // Default to latest (last in numeric-sorted list)
 const latestVersion = odooVersions.length > 0 ? odooVersions[odooVersions.length - 1] : '';
 
-// #403: job history (every job, newest first, raw errors; admin-only route).
+// Job history: every job, newest first, raw errors (admin-only route).
 // Rendered by the page script from this JSON, the same path its refresh uses.
 let initialJobs: unknown[] = [];
 try {
@@ -71,258 +66,284 @@ try {
   // non-blocking: the list loads on the client refresh
 }
 // Inline JSON must not close the <script> element: error text is user-influenced.
-const initialJobsJson = JSON.stringify(initialJobs).replace(/</g, '\\u003c');
+const inlineJson = (value: unknown) => JSON.stringify(value).replace(/</g, '\\u003c');
 ---
 
-<AdminLayout title="Operations — Admin">
+<AdminLayout title="Jobs & Operations - Admin">
   <!-- Flash banner -->
   <div data-testid="flash-banner" hidden class="fixed top-4 right-4 z-50 px-5 py-3 rounded-xl shadow-lg text-sm font-medium border"></div>
 
   <div class="mb-6">
-    <h1 class="text-2xl font-bold text-gray-900">Operations</h1>
-    <p class="text-sm text-gray-500 mt-1">Long-running indexer commands — results tracked as jobs</p>
+    <div class="flex flex-wrap items-center gap-x-4 gap-y-2">
+      <h1 class="text-2xl font-bold text-gray-900 mr-auto">Jobs &amp; Operations</h1>
+      <!-- Health strip: one badge per check of /api/operations/diagnose. -->
+      <div data-testid="diagnose-strip" aria-live="polite" class="flex flex-wrap items-center gap-2"></div>
+      <button
+        type="button"
+        id="btn-refresh-diagnose"
+        data-testid="diagnose-recheck"
+        class="text-xs px-3 py-1.5 rounded-lg border border-gray-300 bg-white text-gray-600 hover:bg-gray-50 disabled:opacity-60 disabled:cursor-not-allowed"
+      >
+        Re-check
+      </button>
+    </div>
+    <details data-testid="diagnose-details" class="mt-2 text-sm">
+      <summary class="cursor-pointer text-xs text-gray-500">Health check details</summary>
+      <ul data-testid="diagnose-detail-list" class="mt-2 space-y-1 bg-white rounded-xl border border-gray-200 p-4 shadow-sm"></ul>
+    </details>
+    <script is:inline type="application/json" id="diagnose-initial" set:html={inlineJson(initialDiagnose)}></script>
   </div>
 
-  <!-- W3 A: System Diagnostics card -->
-  <div class="bg-white rounded-xl border border-gray-200 p-5 mb-6 shadow-sm">
-    <div class="flex items-start justify-between gap-3 mb-4">
-      <div class="flex items-start gap-3">
-        <span class="text-2xl">🩺</span>
-        <div>
-          <h2 class="text-base font-semibold text-gray-800">System Diagnostics</h2>
-          <p class="text-xs text-gray-500 mt-0.5">Cross-tier health check: PG, Neo4j, MCP endpoint, compose mounts</p>
-        </div>
+  <!-- Job history: every Web UI job, running and queued first, then newest
+       first; open one for its error and log. Rendered by renderJobs(). -->
+  <div id="jobs" class="mb-6 bg-white rounded-xl border border-gray-200 shadow-sm overflow-hidden">
+    <div class="px-5 py-4 border-b border-gray-100 flex items-start justify-between gap-3">
+      <div>
+        <h2 class="text-base font-semibold text-gray-800">Jobs</h2>
+        <p class="text-xs text-gray-500 mt-0.5">
+          Jobs started from the Web UI, running ones first, then newest first. Open a job to see why it failed and its log.
+          Runs started from the CLI or the scheduled reindex log to the system journal.
+        </p>
       </div>
-      {diagnoseData && (
-        <span class={`text-xs font-semibold px-3 py-1 rounded-full ${
-          diagnoseData.overall === 'ok'
-            ? 'bg-green-100 text-green-700'
-            : 'bg-red-100 text-red-700'
-        }`}>
-          {diagnoseData.overall === 'ok' ? 'All OK' : 'Degraded'}
-        </span>
-      )}
-    </div>
-    {!diagnoseData ? (
-      <p class="text-sm text-gray-400 italic">Diagnostics unavailable (could not reach API).</p>
-    ) : (
-      <div class="space-y-2">
-        {diagnoseData.checks.map((check) => (
-          <div class="flex items-start gap-3 text-sm">
-            <span class={`mt-0.5 text-base leading-none ${
-              check.status === 'ok' ? 'text-green-500' :
-              check.status === 'error' ? 'text-red-500' :
-              'text-gray-400'
-            }`}>
-              {check.status === 'ok' ? '✓' : check.status === 'error' ? '✗' : '~'}
-            </span>
-            <div>
-              <span class="font-medium text-gray-700">{check.name}</span>
-              <span class="ml-2 text-gray-500">{check.detail}</span>
-            </div>
-          </div>
-        ))}
-      </div>
-    )}
-    <div class="mt-4">
       <button
-        id="btn-refresh-diagnose"
+        type="button"
+        data-testid="jobs-refresh"
         class="text-xs px-3 py-1.5 rounded-lg border border-gray-300 text-gray-600 hover:bg-gray-50"
       >
         Refresh
       </button>
     </div>
-  </div>
-
-  <!-- Active job status (shown after spawn).
-       Tailwind `flex` overrides `[hidden] { display: none }` because utility
-       classes win on specificity, so we use the `hidden` utility class instead
-       of the HTML attribute — and the JS toggle below now adds/removes the
-       class rather than the attribute. -->
-  <div data-testid="active-job-container" class="hidden mb-6 bg-viindoo-info/5 border border-viindoo-info/20 rounded-xl px-5 py-4 items-center gap-4">
-    <div>
+    <!-- Shown after a job is started. The `hidden` class (not the attribute)
+         toggles it, since a Tailwind display utility overrides `[hidden]`. -->
+    <div data-testid="active-job-container" class="hidden px-5 py-3 bg-viindoo-info/5 border-b border-viindoo-info/20 flex-wrap items-center gap-x-3">
       <p class="text-sm font-semibold text-viindoo-info">Job started</p>
-      <p data-testid="active-job-id" class="text-xs text-viindoo-info mt-0.5"></p>
+      <p data-testid="active-job-id" class="text-xs text-viindoo-info"></p>
+    </div>
+    <div data-testid="operations-empty-state" hidden={initialJobs.length > 0} class="py-8 text-center text-gray-500">
+      <p class="text-3xl mb-2">⚙️</p>
+      <p class="font-medium">No jobs yet. Start an operation below to see it here.</p>
+    </div>
+    <div data-testid="recent-jobs-list" class="divide-y divide-gray-100 max-h-[60vh] overflow-y-auto"></div>
+    <script is:inline type="application/json" id="jobs-initial" set:html={inlineJson(initialJobs)}></script>
+  </div>
+
+  <h2 class="text-base font-semibold text-gray-800 mb-3">Maintenance</h2>
+  <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start mb-4">
+    <!-- Index Core -->
+    <div class="bg-white rounded-xl border border-gray-200 p-4 shadow-sm">
+      <h3 class="text-sm font-semibold text-gray-800">Index Core API</h3>
+      <p class="text-xs text-gray-500 mt-0.5 mb-3">Index Odoo core symbols (models, fields, methods) into the graph DB</p>
+      <form data-testid="index-core-form" class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div>
+          <label class="block text-xs font-medium text-gray-600 mb-1">Source path</label>
+          <input
+            name="source"
+            type="text"
+            placeholder="/srv/odoo/17.0"
+            data-testid="ops-index-core-source-input"
+            class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm text-gray-900 bg-white focus:outline-none focus:ring-2 focus:ring-viindoo-primary-deep"
+            required
+          />
+        </div>
+        <div>
+          <label class="block text-xs font-medium text-gray-600 mb-1">Version</label>
+          <select
+            name="version"
+            data-testid="ops-index-core-version-input"
+            class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm text-gray-900 bg-white focus:outline-none focus:ring-2 focus:ring-viindoo-primary-deep"
+            required
+          >
+            {odooVersions.length === 0 ? (
+              <option value="">- no versions available -</option>
+            ) : (
+              odooVersions.map((v) => (
+                <option value={v} selected={v === latestVersion}>{v}</option>
+              ))
+            )}
+          </select>
+        </div>
+        <div class="sm:col-span-2">
+          <label class="block text-xs font-medium text-gray-600 mb-1">Static data dir (optional)</label>
+          <input
+            name="static_data_dir"
+            type="text"
+            placeholder="/path/to/static-data"
+            data-testid="ops-index-core-static-dir-input"
+            class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm text-gray-900 bg-white focus:outline-none focus:ring-2 focus:ring-viindoo-primary-deep"
+          />
+        </div>
+        <div class="sm:col-span-2">
+          <button
+            type="submit"
+            data-testid="index-core-button"
+            class="bg-viindoo-primary hover:bg-viindoo-primary-bright text-viindoo-bg-0 text-sm font-medium px-5 py-2 rounded-lg transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
+          >
+            Start Index Core
+          </button>
+        </div>
+      </form>
+    </div>
+
+    <!-- Seed Patterns -->
+    <div class="bg-white rounded-xl border border-gray-200 p-4 shadow-sm">
+      <h3 class="text-sm font-semibold text-gray-800">Seed Patterns</h3>
+      <p class="text-xs text-gray-500 mt-0.5 mb-3">Load curated pattern catalogue into the graph + vector store</p>
+      <form data-testid="seed-patterns-form" class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div>
+          <label class="block text-xs font-medium text-gray-600 mb-1">Version (optional)</label>
+          <select
+            name="version"
+            data-testid="ops-seed-patterns-version-input"
+            class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm text-gray-900 bg-white focus:outline-none focus:ring-2 focus:ring-viindoo-primary-deep"
+          >
+            <option value="">- all versions -</option>
+            {odooVersions.map((v) => (
+              <option value={v}>{v}</option>
+            ))}
+          </select>
+        </div>
+        <div>
+          <label class="block text-xs font-medium text-gray-600 mb-1">Patterns file (optional)</label>
+          <input
+            name="patterns_file"
+            type="text"
+            placeholder="/path/to/patterns.json"
+            data-testid="ops-seed-patterns-file-input"
+            class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm text-gray-900 bg-white focus:outline-none focus:ring-2 focus:ring-viindoo-primary-deep"
+          />
+        </div>
+        <div class="sm:col-span-2 flex flex-wrap items-center gap-4">
+          <label class="flex items-center gap-2 text-sm text-gray-600 cursor-pointer">
+            <input name="no_embed" type="checkbox" value="1" data-testid="ops-seed-no-embed-input" class="rounded" />
+            No embed
+          </label>
+          <label class="flex items-center gap-2 text-sm text-gray-600 cursor-pointer">
+            <input name="force" type="checkbox" value="1" data-testid="ops-seed-force-input" class="rounded" />
+            Force
+          </label>
+          <button
+            type="submit"
+            data-testid="seed-patterns-button"
+            class="bg-green-700 hover:bg-green-800 text-white text-sm font-medium px-5 py-2 rounded-lg transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
+          >
+            Seed Patterns
+          </button>
+        </div>
+      </form>
+    </div>
+
+    <!-- Backup -->
+    <div class="bg-white rounded-xl border border-gray-200 p-4 shadow-sm">
+      <h3 class="text-sm font-semibold text-gray-800">Create Backup</h3>
+      <p class="text-xs text-gray-500 mt-0.5 mb-3">Bundle PG dump + Neo4j dump + encrypted FERNET key into a tar.gz archive</p>
+      <form data-testid="backup-form" class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div>
+          <label class="block text-xs font-medium text-gray-600 mb-1">Output path (optional)</label>
+          <input
+            name="output"
+            type="text"
+            placeholder="Leave blank for auto-timestamped path"
+            data-testid="ops-backup-output-input"
+            class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm text-gray-900 bg-white focus:outline-none focus:ring-2 focus:ring-viindoo-primary-deep"
+          />
+        </div>
+        <div>
+          <label class="block text-xs font-medium text-gray-600 mb-1">Bundle passphrase env var (optional)</label>
+          <input
+            name="bundle_passphrase_env"
+            type="text"
+            placeholder="e.g. BUNDLE_PASSPHRASE"
+            data-testid="ops-backup-passphrase-env-input"
+            class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm text-gray-900 bg-white focus:outline-none focus:ring-2 focus:ring-viindoo-primary-deep"
+          />
+        </div>
+        <div class="sm:col-span-2">
+          <button
+            type="submit"
+            data-testid="backup-button"
+            class="bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium px-5 py-2 rounded-lg transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
+          >
+            Create Backup
+          </button>
+        </div>
+      </form>
+
+      <!-- Backup log stream (shown after job starts) -->
+      <div data-testid="backup-log-container" hidden class="mt-4">
+        <div class="flex items-center justify-between mb-2">
+          <p class="text-xs font-semibold text-gray-700">Backup log</p>
+          <span data-testid="backup-status-badge" class="text-xs px-2 py-0.5 bg-yellow-100 text-yellow-700 rounded-full">pending</span>
+        </div>
+        <pre
+          data-testid="backup-log"
+          class="bg-gray-900 text-green-400 rounded-lg p-3 text-xs font-mono overflow-x-auto max-h-64 overflow-y-auto whitespace-pre-wrap"
+        ></pre>
+        <p data-testid="backup-download-link" hidden class="mt-2 text-sm text-viindoo-primary-text font-medium"></p>
+      </div>
+    </div>
+
+    <!-- Restore Upload -->
+    <div class="bg-white rounded-xl border border-red-200 p-4 shadow-sm">
+      <h3 class="text-sm font-semibold text-red-700">Restore from Backup Bundle</h3>
+      <p class="text-xs text-gray-500 mt-0.5 mb-3">
+        Upload a <code>.tar.gz</code> backup bundle to replace the current data; you are asked to confirm first.
+        Service enters maintenance mode during restore.
+        Requires admin session with MFA verified within last 5 minutes.
+        A pre-restore safety backup is created automatically.
+      </p>
+      <form data-testid="restore-form" class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div>
+          <label class="block text-xs font-medium text-gray-600 mb-1">
+            Backup bundle (.tar.gz, max 500MB)
+          </label>
+          <input
+            name="file"
+            type="file"
+            accept=".tar.gz,.tgz"
+            data-testid="restore-file-input"
+            class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-red-400"
+            required
+          />
+          <p class="text-xs text-gray-400 mt-1">Max 500MB. Bundle must contain manifest.json and a PostgreSQL dump.</p>
+        </div>
+        <div>
+          <label class="block text-xs font-medium text-gray-600 mb-1">
+            Fernet passphrase env var (optional)
+          </label>
+          <input
+            name="passphrase_env"
+            type="text"
+            placeholder="RESTORE_PASSPHRASE"
+            data-testid="restore-passphrase-env-input"
+            class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-red-400"
+          />
+          <p class="text-xs text-gray-400 mt-1">Leave blank if bundle has no fernet.enc.</p>
+        </div>
+        <div class="sm:col-span-2">
+          <button
+            type="submit"
+            data-testid="restore-button"
+            class="bg-red-600 hover:bg-red-700 text-white text-sm font-medium px-5 py-2 rounded-lg transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
+          >
+            Upload &amp; Restore
+          </button>
+        </div>
+      </form>
+      <!-- Restore result -->
+      <div data-testid="restore-result" hidden class="mt-4 bg-gray-50 rounded-lg border border-gray-200 px-4 py-3">
+        <p class="text-xs font-semibold text-gray-600 mb-1">Restore result</p>
+        <pre data-testid="restore-result-content" class="text-xs font-mono text-gray-700 whitespace-pre-wrap overflow-x-auto max-h-64"></pre>
+      </div>
     </div>
   </div>
 
-  <!-- Index Core -->
-  <div class="bg-white rounded-xl border border-gray-200 p-5 mb-6 shadow-sm">
-    <div class="flex items-start gap-3 mb-4">
-      <span class="text-2xl">📚</span>
-      <div>
-        <h2 class="text-base font-semibold text-gray-800">Index Core API</h2>
-        <p class="text-xs text-gray-500 mt-0.5">Index Odoo core symbols (models, fields, methods) into the graph DB</p>
-      </div>
-    </div>
-    <form data-testid="index-core-form" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-      <div>
-        <label class="block text-xs font-medium text-gray-600 mb-1">Source path</label>
-        <input
-          name="source"
-          type="text"
-          placeholder="/srv/odoo/17.0"
-          data-testid="ops-index-core-source-input"
-          class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm text-gray-900 bg-white focus:outline-none focus:ring-2 focus:ring-viindoo-primary-deep"
-          required
-        />
-      </div>
-      <div>
-        <label class="block text-xs font-medium text-gray-600 mb-1">Version</label>
-        <select
-          name="version"
-          data-testid="ops-index-core-version-input"
-          class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm text-gray-900 bg-white focus:outline-none focus:ring-2 focus:ring-viindoo-primary-deep"
-          required
-        >
-          {odooVersions.length === 0 ? (
-            <option value="">— no versions available —</option>
-          ) : (
-            odooVersions.map((v) => (
-              <option value={v} selected={v === latestVersion}>{v}</option>
-            ))
-          )}
-        </select>
-      </div>
-      <div>
-        <label class="block text-xs font-medium text-gray-600 mb-1">Static data dir (optional)</label>
-        <input
-          name="static_data_dir"
-          type="text"
-          placeholder="/path/to/static-data"
-          data-testid="ops-index-core-static-dir-input"
-          class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm text-gray-900 bg-white focus:outline-none focus:ring-2 focus:ring-viindoo-primary-deep"
-        />
-      </div>
-      <div class="sm:col-span-2 lg:col-span-3 flex justify-start">
-        <button
-          type="submit"
-          data-testid="index-core-button"
-          class="bg-viindoo-primary hover:bg-viindoo-primary-bright text-viindoo-bg-0 text-sm font-medium px-5 py-2 rounded-lg transition-colors"
-        >
-          Start Index Core
-        </button>
-      </div>
-    </form>
-  </div>
-
-  <!-- Seed Patterns -->
-  <div class="bg-white rounded-xl border border-gray-200 p-5 mb-6 shadow-sm">
-    <div class="flex items-start gap-3 mb-4">
-      <span class="text-2xl">🌱</span>
-      <div>
-        <h2 class="text-base font-semibold text-gray-800">Seed Patterns</h2>
-        <p class="text-xs text-gray-500 mt-0.5">Load curated pattern catalogue into the graph + vector store</p>
-      </div>
-    </div>
-    <form data-testid="seed-patterns-form" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-      <div>
-        <label class="block text-xs font-medium text-gray-600 mb-1">Version (optional)</label>
-        <select
-          name="version"
-          data-testid="ops-seed-patterns-version-input"
-          class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm text-gray-900 bg-white focus:outline-none focus:ring-2 focus:ring-viindoo-primary-deep"
-        >
-          <option value="">— all versions —</option>
-          {odooVersions.map((v) => (
-            <option value={v}>{v}</option>
-          ))}
-        </select>
-      </div>
-      <div>
-        <label class="block text-xs font-medium text-gray-600 mb-1">Patterns file (optional)</label>
-        <input
-          name="patterns_file"
-          type="text"
-          placeholder="/path/to/patterns.json"
-          data-testid="ops-seed-patterns-file-input"
-          class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm text-gray-900 bg-white focus:outline-none focus:ring-2 focus:ring-viindoo-primary-deep"
-        />
-      </div>
-      <div class="flex items-end gap-3">
-        <label class="flex items-center gap-2 text-sm text-gray-600 cursor-pointer">
-          <input name="no_embed" type="checkbox" value="1" data-testid="ops-seed-no-embed-input" class="rounded" />
-          No embed
-        </label>
-        <label class="flex items-center gap-2 text-sm text-gray-600 cursor-pointer">
-          <input name="force" type="checkbox" value="1" data-testid="ops-seed-force-input" class="rounded" />
-          Force
-        </label>
-      </div>
-      <div class="sm:col-span-2 lg:col-span-3 flex justify-start">
-        <button
-          type="submit"
-          data-testid="seed-patterns-button"
-          class="bg-green-700 hover:bg-green-800 text-white text-sm font-medium px-5 py-2 rounded-lg transition-colors"
-        >
-          Seed Patterns
-        </button>
-      </div>
-    </form>
-  </div>
-
-  <!-- Apply Preset -->
-  <div class="bg-white rounded-xl border border-gray-200 p-5 mb-6 shadow-sm">
-    <div class="flex items-start gap-3 mb-4">
-      <span class="text-2xl">⚡</span>
-      <div>
-        <h2 class="text-base font-semibold text-gray-800">Apply Preset</h2>
-        <p class="text-xs text-gray-500 mt-0.5">Register a predefined set of repos + profiles in one click</p>
-      </div>
-    </div>
-    <form data-testid="apply-preset-form" class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-      <div>
-        <label class="block text-xs font-medium text-gray-600 mb-1">Preset</label>
-        <select
-          name="name"
-          data-testid="ops-preset-name-input"
-          class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm text-gray-900 bg-white focus:outline-none focus:ring-2 focus:ring-viindoo-primary-deep"
-          required
-        >
-          <option value="">— select preset —</option>
-          {presets.map((p) => <option value={p}>{p}</option>)}
-        </select>
-      </div>
-      <div>
-        <label class="block text-xs font-medium text-gray-600 mb-1">Repo base dir (optional)</label>
-        <input
-          name="repo_base_dir"
-          type="text"
-          placeholder="/srv/odoo"
-          data-testid="ops-preset-repo-base-input"
-          class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm text-gray-900 bg-white focus:outline-none focus:ring-2 focus:ring-viindoo-primary-deep"
-        />
-      </div>
-      <div class="sm:col-span-2 flex items-center gap-3">
-        <label class="flex items-center gap-2 text-sm text-gray-600 cursor-pointer">
-          <input name="dry_run" type="checkbox" value="1" data-testid="ops-preset-dry-run-input" class="rounded" />
-          Dry run (preview only)
-        </label>
-        <button
-          type="submit"
-          data-testid="apply-preset-button"
-          class="bg-amber-500 hover:bg-amber-600 text-gray-900 text-sm font-medium px-5 py-2 rounded-lg transition-colors"
-        >
-          Apply Preset
-        </button>
-      </div>
-    </form>
-
-    <!-- Preset result (shown after apply) -->
-    <div data-testid="preset-result" hidden class="mt-4 bg-gray-50 rounded-lg border border-gray-200 px-4 py-3">
-      <pre data-testid="preset-result-content" class="text-xs font-mono text-gray-700 whitespace-pre-wrap overflow-x-auto max-h-64"></pre>
-    </div>
-  </div>
-
-  <!-- DB Migrations (read-only display) — M9 W-UO -->
-  <div class="bg-white rounded-xl border border-gray-200 p-5 mb-6 shadow-sm">
-    <div class="flex items-start gap-3 mb-4">
-      <span class="text-2xl">📋</span>
-      <div>
-        <h2 class="text-base font-semibold text-gray-800">Database Migrations</h2>
-        <p class="text-xs text-gray-500 mt-0.5">Applied yoyo migrations (read-only — trigger via deploy script per ADR-0001)</p>
-      </div>
-    </div>
+  <!-- DB Migrations (read-only display) -->
+  <details data-testid="migrations-section" class="mb-3 bg-white rounded-xl border border-gray-200 p-4 shadow-sm">
+    <summary data-testid="migrations-summary" class="cursor-pointer">
+      <h2 class="inline text-sm font-semibold text-gray-800">Database Migrations</h2>
+      <span class="ml-2 text-xs text-gray-500 break-all">{migrationsSummary}</span>
+    </summary>
+    <p class="text-xs text-gray-500 mt-2 mb-2">Read-only. Migrations are applied by the deploy script.</p>
     <div data-testid="migrations-list" class="overflow-x-auto">
       {migrationsData.migrations.length === 0 ? (
         <p class="text-xs text-gray-400">No migrations recorded yet.</p>
@@ -338,7 +359,7 @@ const initialJobsJson = JSON.stringify(initialJobs).replace(/</g, '\\u003c');
             {migrationsData.migrations.map((m) => (
               <tr class="border-t border-gray-100">
                 <td class="px-3 py-2 font-mono text-xs">{m.id}</td>
-                <td class="px-3 py-2 text-xs text-gray-500">{m.applied_at ?? '—'}</td>
+                <td class="px-3 py-2 text-xs text-gray-500">{m.applied_at ?? '-'}</td>
               </tr>
             ))}
           </tbody>
@@ -346,169 +367,26 @@ const initialJobsJson = JSON.stringify(initialJobs).replace(/</g, '\\u003c');
       )}
       <p class="text-xs text-gray-400 mt-2">{migrationsData.count} migration(s) applied</p>
     </div>
-  </div>
+  </details>
 
-  <!-- Backup (M9 W-BK) -->
-  <div class="bg-white rounded-xl border border-gray-200 p-5 mb-6 shadow-sm">
-    <div class="flex items-start gap-3 mb-4">
-      <span class="text-2xl">💾</span>
-      <div>
-        <h2 class="text-base font-semibold text-gray-800">Create Backup</h2>
-        <p class="text-xs text-gray-500 mt-0.5">Bundle PG dump + Neo4j dump + encrypted FERNET key into a tar.gz archive</p>
-      </div>
-    </div>
-    <form data-testid="backup-form" class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-      <div>
-        <label class="block text-xs font-medium text-gray-600 mb-1">Output path (optional)</label>
-        <input
-          name="output"
-          type="text"
-          placeholder="Leave blank for auto-timestamped path"
-          data-testid="ops-backup-output-input"
-          class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm text-gray-900 bg-white focus:outline-none focus:ring-2 focus:ring-viindoo-primary-deep"
-        />
-      </div>
-      <div>
-        <label class="block text-xs font-medium text-gray-600 mb-1">Bundle passphrase env var (optional)</label>
-        <input
-          name="bundle_passphrase_env"
-          type="text"
-          placeholder="e.g. BUNDLE_PASSPHRASE"
-          data-testid="ops-backup-passphrase-env-input"
-          class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm text-gray-900 bg-white focus:outline-none focus:ring-2 focus:ring-viindoo-primary-deep"
-        />
-      </div>
-      <div class="sm:col-span-2 flex justify-start">
-        <button
-          type="submit"
-          data-testid="backup-button"
-          class="bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium px-5 py-2 rounded-lg transition-colors"
-        >
-          Create Backup
-        </button>
-      </div>
-    </form>
-
-    <!-- Backup log stream (shown after job starts) -->
-    <div data-testid="backup-log-container" hidden class="mt-4">
-      <div class="flex items-center justify-between mb-2">
-        <p class="text-xs font-semibold text-gray-700">Backup log</p>
-        <span data-testid="backup-status-badge" class="text-xs px-2 py-0.5 bg-yellow-100 text-yellow-700 rounded-full">pending</span>
-      </div>
-      <pre
-        data-testid="backup-log"
-        class="bg-gray-900 text-green-400 rounded-lg p-3 text-xs font-mono overflow-x-auto max-h-64 overflow-y-auto whitespace-pre-wrap"
-      ></pre>
-      <p data-testid="backup-download-link" hidden class="mt-2 text-sm text-viindoo-primary-text font-medium"></p>
-    </div>
-  </div>
-
-  <!-- Restore Upload (M9 W-RS) -->
-  <div class="bg-white rounded-xl border border-red-200 p-5 mb-6 shadow-sm">
-    <div class="flex items-start gap-3 mb-4">
-      <span class="text-2xl">&#9888;</span>
-      <div>
-        <h2 class="text-base font-semibold text-red-700">Restore from Backup Bundle</h2>
-        <p class="text-xs text-gray-500 mt-0.5">
-          Upload a <code>.tar.gz</code> backup bundle. Service enters maintenance mode during restore.
-          Requires admin session with MFA verified within last 5 minutes.
-          A pre-restore safety backup is created automatically.
-        </p>
-      </div>
-    </div>
-    <form data-testid="restore-form" class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-      <div>
-        <label class="block text-xs font-medium text-gray-600 mb-1">
-          Backup bundle (.tar.gz, max 500MB)
-        </label>
-        <input
-          name="file"
-          type="file"
-          accept=".tar.gz,.tgz"
-          data-testid="restore-file-input"
-          class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-red-400"
-          required
-        />
-        <p class="text-xs text-gray-400 mt-1">Max 500MB. Bundle must contain manifest.json + postgres.sql.</p>
-      </div>
-      <div>
-        <label class="block text-xs font-medium text-gray-600 mb-1">
-          Fernet passphrase env var (optional)
-        </label>
-        <input
-          name="passphrase_env"
-          type="text"
-          placeholder="RESTORE_PASSPHRASE"
-          data-testid="restore-passphrase-env-input"
-          class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-red-400"
-        />
-        <p class="text-xs text-gray-400 mt-1">Leave blank if bundle has no fernet.enc.</p>
-      </div>
-      <div class="sm:col-span-2 flex justify-start">
-        <button
-          type="submit"
-          data-testid="restore-button"
-          class="bg-red-600 hover:bg-red-700 text-white text-sm font-medium px-5 py-2 rounded-lg transition-colors"
-        >
-          Upload &amp; Restore
-        </button>
-      </div>
-    </form>
-    <!-- Restore result -->
-    <div data-testid="restore-result" hidden class="mt-4 bg-gray-50 rounded-lg border border-gray-200 px-4 py-3">
-      <p class="text-xs font-semibold text-gray-600 mb-1">Restore result</p>
-      <pre data-testid="restore-result-content" class="text-xs font-mono text-gray-700 whitespace-pre-wrap overflow-x-auto max-h-64"></pre>
-    </div>
-  </div>
-
-  <!-- FERNET Key Rotation (placeholder — MFA + audit required) — M9 W-UO -->
-  <div class="bg-white rounded-xl border border-amber-200 p-5 mb-6 shadow-sm">
-    <div class="flex items-start gap-3 mb-4">
-      <span class="text-2xl">🔑</span>
-      <div>
-        <h2 class="text-base font-semibold text-amber-700">FERNET Key Rotation</h2>
-        <p class="text-xs text-gray-500 mt-0.5">
-          High-risk operation. Requires fresh MFA verification (within 5 min)
-          and is currently CLI-only. UI trigger deferred to M10.
-        </p>
-      </div>
-    </div>
+  <!-- FERNET Key Rotation: command line only -->
+  <details data-testid="fernet-section" class="bg-white rounded-xl border border-amber-200 p-4 shadow-sm">
+    <summary class="cursor-pointer">
+      <h2 class="inline text-sm font-semibold text-amber-700">FERNET Key Rotation</h2>
+      <span class="ml-2 text-xs text-gray-500">command line only</span>
+    </summary>
+    <p class="text-xs text-gray-500 mt-2 mb-2">
+      High-risk operation. Run it on the server; it cannot be started from this page.
+    </p>
     <div data-testid="fernet-rotation-cli-hint" class="bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
-      <p class="text-xs text-amber-800 font-mono">
+      <p class="text-xs text-amber-800 font-mono break-all">
         $ python -m src.cli rotate-fernet --old-key-env OLD_FERNET_KEY --new-key-env NEW_FERNET_KEY
       </p>
       <p class="text-xs text-gray-500 mt-1">
         See <code>docs/adr/0020-fernet-key-delivery.md</code> for full rotation procedure.
       </p>
     </div>
-  </div>
-
-  <!-- Job history (#403): every Web UI job, newest first; open one for its
-       error and log. Rendered by renderJobs() below from /api/jobs. -->
-  <div id="jobs" class="bg-white rounded-xl border border-gray-200 shadow-sm overflow-hidden">
-    <div class="px-5 py-4 border-b border-gray-100 flex items-start justify-between gap-3">
-      <div>
-        <h2 class="text-base font-semibold text-gray-800">Jobs</h2>
-        <p class="text-xs text-gray-500 mt-0.5">
-          Jobs started from the Web UI, newest first. Open a job to see why it failed and its log.
-          Runs started from the CLI or the scheduled reindex log to the system journal.
-        </p>
-      </div>
-      <button
-        type="button"
-        data-testid="jobs-refresh"
-        class="text-xs px-3 py-1.5 rounded-lg border border-gray-300 text-gray-600 hover:bg-gray-50"
-      >
-        Refresh
-      </button>
-    </div>
-    <div data-testid="operations-empty-state" hidden={initialJobs.length > 0} class="py-12 text-center text-gray-500">
-      <p class="text-3xl mb-2">⚙️</p>
-      <p class="font-medium">No jobs yet. Start an operation above to see it here.</p>
-    </div>
-    <div data-testid="recent-jobs-list" class="divide-y divide-gray-100"></div>
-    <script is:inline type="application/json" id="jobs-initial" set:html={initialJobsJson}></script>
-  </div>
+  </details>
 </AdminLayout>
 
 <script>
@@ -517,7 +395,64 @@ const initialJobsJson = JSON.stringify(initialJobs).replace(/</g, '\\u003c');
   import { flash } from '../../lib/flash';
   import { formatTimestamp, isJobLive, jobDuration, jobWhat, type JobRow } from '../../lib/jobs';
 
-  // ---- Job history (#403) ------------------------------------------------
+  // ---- Health strip --------------------------------------------------------
+  type DiagnoseCheck = { name: string; status: 'ok' | 'error' | 'skipped'; detail: string };
+  type Diagnose = { checks?: DiagnoseCheck[] } | null;
+
+  const checkLabel: Record<string, string> = {
+    pg_container_running: 'PG',
+    neo4j_container_healthy: 'Neo4j',
+    mcp_health: 'MCP',
+    compose_initdb_mount_type: 'Mounts',
+  };
+  const checkBadge: Record<string, string> = {
+    ok: 'bg-green-100 text-green-700',
+    error: 'bg-red-100 text-red-700',
+    skipped: 'bg-gray-200 text-gray-600',
+  };
+
+  function renderDiagnose(data: Diagnose): void {
+    const strip = document.querySelector('[data-testid="diagnose-strip"]');
+    const list = document.querySelector('[data-testid="diagnose-detail-list"]');
+    if (!strip || !list) return;
+    if (!Array.isArray(data?.checks)) {
+      strip.replaceChildren(el('span', 'text-xs text-red-700', 'Diagnostics unavailable'));
+      list.replaceChildren(el('li', 'text-xs text-gray-500', 'Could not reach the diagnostics API.'));
+      return;
+    }
+    strip.replaceChildren(...data.checks.map((check) => {
+      const badge = el('span',
+        `text-xs font-medium px-2.5 py-1 rounded-full ${checkBadge[check.status] ?? checkBadge.skipped}`,
+        `${checkLabel[check.name] ?? check.name} ${check.status}`);
+      badge.setAttribute('data-testid', `diagnose-check-${check.name}`);
+      badge.title = check.detail;
+      return badge;
+    }));
+    list.replaceChildren(...data.checks.map((check) => {
+      const item = el('li', 'text-xs text-gray-500 break-words');
+      item.append(el('span', 'font-medium text-gray-700 mr-2', check.name), `${check.status}: ${check.detail}`);
+      return item;
+    }));
+  }
+
+  try {
+    renderDiagnose(JSON.parse(document.getElementById('diagnose-initial')?.textContent || 'null'));
+  } catch {
+    renderDiagnose(null);
+  }
+
+  document.querySelector('[data-testid="diagnose-recheck"]')?.addEventListener('click', async (e) => {
+    const button = e.currentTarget as HTMLButtonElement;
+    button.disabled = true;
+    button.textContent = 'Checking...';
+    // A degraded result answers 503 with the same body, so read the data, not `ok`.
+    const r = await submitJson<Diagnose>('/api/operations/diagnose', { method: 'GET', stepUp: false });
+    renderDiagnose(r.data);
+    button.disabled = false;
+    button.textContent = 'Re-check';
+  });
+
+  // ---- Job history ---------------------------------------------------------
   const jobBadge: Record<string, string> = {
     queued: 'bg-yellow-100 text-yellow-700',
     running: 'bg-viindoo-info/10 text-viindoo-info',
@@ -620,7 +555,9 @@ const initialJobsJson = JSON.stringify(initialJobs).replace(/</g, '\\u003c');
     );
     const firstRender = existing.size === 0;
     const wanted = location.hash.startsWith('#job-') ? location.hash.slice('#job-'.length) : null;
-    list.replaceChildren(...jobs.map((job) => {
+    // Running and queued jobs stay in view however many newer jobs finished.
+    const ordered = [...jobs].sort((a, b) => Number(isJobLive(b.status)) - Number(isJobLive(a.status)));
+    list.replaceChildren(...ordered.map((job) => {
       const prior = existing.get(String(job.id));
       if (prior && prior.dataset.status === job.status) return prior;
       return jobRow(job, prior?.open ?? (firstRender && wanted === String(job.id)));
@@ -646,20 +583,29 @@ const initialJobsJson = JSON.stringify(initialJobs).replace(/</g, '\\u003c');
   }
   document.querySelector('[data-testid="jobs-refresh"]')?.addEventListener('click', () => refreshJobs());
 
-  function showJobStarted(jobId: number | null, label: string) {
+  async function showJobStarted(jobId: number | null, label: string): Promise<void> {
     const container = document.querySelector('[data-testid="active-job-container"]') as HTMLElement | null;
     const idEl = document.querySelector('[data-testid="active-job-id"]') as HTMLElement | null;
-    if (container && idEl) {
-      idEl.textContent = jobId !== null ? `Job #${jobId}: ${jobWhat(label)} (see Jobs below)` : label;
-      // Swap Tailwind's `hidden` (display:none) for `flex` (display:flex) so
-      // the previously-hidden container becomes visible with its intended
-      // layout. Reversing the action_-job_container fix above also requires
-      // this JS update (removeAttribute on the legacy `hidden` attribute is a
-      // no-op now that we use the class instead).
-      container.classList.remove('hidden');
-      container.classList.add('flex');
+    if (!container || !idEl) return;
+    idEl.textContent = jobId !== null ? `Job #${jobId}: ${jobWhat(label)}` : label;
+    container.classList.remove('hidden');
+    container.classList.add('flex');
+    if (jobId !== null) await refreshJobs();
+    const row = jobId !== null ? document.getElementById(`job-${jobId}`) : null;
+    (row ?? container).scrollIntoView({ block: 'center' });
+  }
+
+  // The form's submit button stays disabled while its request is in flight, so
+  // one action cannot be posted twice.
+  async function whileInFlight(form: HTMLFormElement, run: () => Promise<void>): Promise<void> {
+    const button = form.querySelector('button[type="submit"]') as HTMLButtonElement;
+    if (button.disabled) return;
+    button.disabled = true;
+    try {
+      await run();
+    } finally {
+      button.disabled = false;
     }
-    if (jobId !== null) refreshJobs();
   }
 
   // Index Core
@@ -667,21 +613,23 @@ const initialJobsJson = JSON.stringify(initialJobs).replace(/</g, '\\u003c');
     e.preventDefault();
     const form = e.currentTarget as HTMLFormElement;
     const fd = new FormData(form);
-    const r = await submitJson('/api/operations/index-core', {
-      method: 'POST',
-      body: {
-        source: fd.get('source'),
-        version: fd.get('version'),
-        static_data_dir: fd.get('static_data_dir') ?? '',
-      },
+    await whileInFlight(form, async () => {
+      const r = await submitJson('/api/operations/index-core', {
+        method: 'POST',
+        body: {
+          source: fd.get('source'),
+          version: fd.get('version'),
+          static_data_dir: fd.get('static_data_dir') ?? '',
+        },
+      });
+      const data = r.data as { message?: string; job_id?: number };
+      if (r.ok) {
+        flash(data.message ?? 'Index core started.');
+        showJobStarted(data.job_id ?? null, `core:${fd.get('version')}`);
+      } else {
+        flash(r.error!, { error: true });
+      }
     });
-    const data = r.data as { message?: string; job_id?: number };
-    if (r.ok) {
-      flash(data.message ?? 'Index core started.');
-      showJobStarted(data.job_id ?? null, `core:${fd.get('version')}`);
-    } else {
-      flash(r.error!, { error: true });
-    }
   });
 
   // Seed Patterns
@@ -689,86 +637,90 @@ const initialJobsJson = JSON.stringify(initialJobs).replace(/</g, '\\u003c');
     e.preventDefault();
     const form = e.currentTarget as HTMLFormElement;
     const fd = new FormData(form);
-    const r = await submitJson('/api/operations/seed-patterns', {
-      method: 'POST',
-      body: {
-        version: String(fd.get('version') ?? ''),
-        patterns_file: String(fd.get('patterns_file') ?? ''),
-        no_embed: fd.get('no_embed') ? '1' : '',
-        force: fd.get('force') ? '1' : '',
-      },
+    await whileInFlight(form, async () => {
+      const r = await submitJson('/api/operations/seed-patterns', {
+        method: 'POST',
+        body: {
+          version: String(fd.get('version') ?? ''),
+          patterns_file: String(fd.get('patterns_file') ?? ''),
+          no_embed: fd.get('no_embed') ? '1' : '',
+          force: fd.get('force') ? '1' : '',
+        },
+      });
+      const data = r.data as { message?: string; job_id?: number };
+      if (r.ok) {
+        flash(data.message ?? 'Seed patterns started.');
+        showJobStarted(data.job_id ?? null, 'patterns');
+      } else {
+        flash(r.error!, { error: true });
+      }
     });
-    const data = r.data as { message?: string; job_id?: number };
-    if (r.ok) {
-      flash(data.message ?? 'Seed patterns started.');
-      showJobStarted(data.job_id ?? null, 'patterns');
-    } else {
-      flash(r.error!, { error: true });
-    }
   });
 
-  // Backup (M9 W-BK)
+  // Backup
   document.querySelector('[data-testid="backup-form"]')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const form = e.currentTarget as HTMLFormElement;
     const fd = new FormData(form);
-    const r = await submitJson('/api/operations/backup', {
-      method: 'POST',
-      body: {
-        output: String(fd.get('output') ?? ''),
-        bundle_passphrase_env: String(fd.get('bundle_passphrase_env') ?? ''),
-      },
+    await whileInFlight(form, async () => {
+      const r = await submitJson('/api/operations/backup', {
+        method: 'POST',
+        body: {
+          output: String(fd.get('output') ?? ''),
+          bundle_passphrase_env: String(fd.get('bundle_passphrase_env') ?? ''),
+        },
+      });
+      const data = r.data as { message?: string; job_id?: string; output?: string };
+      if (!r.ok) {
+        flash(r.error!, { error: true });
+        return;
+      }
+
+      flash(data.message ?? 'Backup started.');
+      const jobId: string = String(data.job_id ?? '');
+      const outputPath: string = data.output ?? '';
+
+      const logContainer = document.querySelector('[data-testid="backup-log-container"]') as HTMLElement | null;
+      const logEl = document.querySelector('[data-testid="backup-log"]') as HTMLElement | null;
+      const badgeEl = document.querySelector('[data-testid="backup-status-badge"]') as HTMLElement | null;
+      const downloadEl = document.querySelector('[data-testid="backup-download-link"]') as HTMLElement | null;
+      if (logContainer) logContainer.removeAttribute('hidden');
+      if (badgeEl) { badgeEl.textContent = 'running'; badgeEl.className = 'text-xs px-2 py-0.5 bg-viindoo-info/10 text-viindoo-info rounded-full'; }
+
+      const es = new EventSource(`/api/operations/backup/${jobId}/stream`);
+      es.onmessage = (evt) => {
+        let parsed: Record<string, unknown>;
+        try { parsed = JSON.parse(evt.data); } catch { return; }
+        if (parsed.line && logEl) {
+          logEl.textContent += parsed.line + '\n';
+          logEl.scrollTop = logEl.scrollHeight;
+        }
+        if (parsed.done) {
+          es.close();
+          const ok = parsed.exit_code === 0;
+          if (badgeEl) {
+            badgeEl.textContent = ok ? 'done' : 'error';
+            badgeEl.className = `text-xs px-2 py-0.5 rounded-full ${ok ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}`;
+          }
+          if (ok && downloadEl && outputPath) {
+            downloadEl.textContent = `Backup saved: ${outputPath}`;
+            downloadEl.removeAttribute('hidden');
+          }
+          flash(ok ? `Backup complete: ${outputPath}` : 'Backup failed - check log.', ok ? {} : { error: true });
+        }
+        if (parsed.error) {
+          es.close();
+          flash(String(parsed.error), { error: true });
+        }
+      };
+      es.onerror = () => {
+        es.close();
+        if (badgeEl) { badgeEl.textContent = 'error'; badgeEl.className = 'text-xs px-2 py-0.5 bg-red-100 text-red-700 rounded-full'; }
+      };
     });
-    const data = r.data as { message?: string; job_id?: string; output?: string };
-    if (!r.ok) {
-      flash(r.error!, { error: true });
-      return;
-    }
-
-    flash(data.message ?? 'Backup started.');
-    const jobId: string = String(data.job_id ?? '');
-    const outputPath: string = data.output ?? '';
-
-    const logContainer = document.querySelector('[data-testid="backup-log-container"]') as HTMLElement | null;
-    const logEl = document.querySelector('[data-testid="backup-log"]') as HTMLElement | null;
-    const badgeEl = document.querySelector('[data-testid="backup-status-badge"]') as HTMLElement | null;
-    const downloadEl = document.querySelector('[data-testid="backup-download-link"]') as HTMLElement | null;
-    if (logContainer) logContainer.removeAttribute('hidden');
-    if (badgeEl) { badgeEl.textContent = 'running'; badgeEl.className = 'text-xs px-2 py-0.5 bg-viindoo-info/10 text-viindoo-info rounded-full'; }
-
-    const es = new EventSource(`/api/operations/backup/${jobId}/stream`);
-    es.onmessage = (evt) => {
-      let parsed: Record<string, unknown>;
-      try { parsed = JSON.parse(evt.data); } catch { return; }
-      if (parsed.line && logEl) {
-        logEl.textContent += parsed.line + '\n';
-        logEl.scrollTop = logEl.scrollHeight;
-      }
-      if (parsed.done) {
-        es.close();
-        const ok = parsed.exit_code === 0;
-        if (badgeEl) {
-          badgeEl.textContent = ok ? 'done' : 'error';
-          badgeEl.className = `text-xs px-2 py-0.5 rounded-full ${ok ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}`;
-        }
-        if (ok && downloadEl && outputPath) {
-          downloadEl.textContent = `Backup saved: ${outputPath}`;
-          downloadEl.removeAttribute('hidden');
-        }
-        flash(ok ? `Backup complete: ${outputPath}` : 'Backup failed — check log.', ok ? {} : { error: true });
-      }
-      if (parsed.error) {
-        es.close();
-        flash(String(parsed.error), { error: true });
-      }
-    };
-    es.onerror = () => {
-      es.close();
-      if (badgeEl) { badgeEl.textContent = 'error'; badgeEl.className = 'text-xs px-2 py-0.5 bg-red-100 text-red-700 rounded-full'; }
-    };
   });
 
-  // Restore Upload (M9 W-RS)
+  // Restore Upload
   document.querySelector('[data-testid="restore-form"]')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const form = e.currentTarget as HTMLFormElement;
@@ -783,67 +735,33 @@ const initialJobsJson = JSON.stringify(initialJobs).replace(/</g, '\\u003c');
       flash('File exceeds 500MB limit.', { error: true });
       return;
     }
+    const confirmed = window.confirm(
+      `Restore from "${fileObj.name}"?\n\n` +
+      'This replaces the current PostgreSQL database (accounts, API keys, repositories, ' +
+      'embeddings) and, if the bundle holds a graph export, the Neo4j graph. ' +
+      'Changes made after the backup was taken are lost.',
+    );
+    if (!confirmed) return;
     const uploadFd = new FormData();
     uploadFd.append('file', fileObj);
-    flash('Uploading backup bundle...');
-    const btn = form.querySelector('[data-testid="restore-button"]') as HTMLButtonElement;
-    if (btn) btn.disabled = true;
-    try {
+    await whileInFlight(form, async () => {
+      flash('Uploading backup bundle...');
       const r = await submitJson('/api/operations/restore', { method: 'POST', body: uploadFd });
       const data = r.data as { job_id?: number | string; safety_backup?: string };
       const resultEl = document.querySelector('[data-testid="restore-result"]') as HTMLElement | null;
       const resultContent = document.querySelector('[data-testid="restore-result-content"]') as HTMLElement | null;
+      if (resultEl && resultContent) {
+        resultContent.textContent = r.ok
+          ? JSON.stringify(data, null, 2)
+          // extractApiError, not the raw `detail`, which may be an object.
+          : extractApiError(r.data, 'Unknown error');
+        resultEl.removeAttribute('hidden');
+      }
       if (r.ok) {
-        if (resultEl && resultContent) {
-          resultContent.textContent = JSON.stringify(data, null, 2);
-          resultEl.removeAttribute('hidden');
-        }
         flash(`Restore started (job ${data.job_id}). Safety backup: ${data.safety_backup ?? 'n/a'}`);
       } else {
-        if (resultEl && resultContent) {
-          // OBJ-RISK fix: use extractApiError instead of raw data.detail to avoid [object Object]
-          resultContent.textContent = extractApiError(r.data, 'Unknown error');
-          resultEl.removeAttribute('hidden');
-        }
         flash(r.error!, { error: true });
       }
-    } catch (err) {
-      flash('Restore upload failed: ' + String(err), { error: true });
-    } finally {
-      if (btn) btn.disabled = false;
-    }
-  });
-
-  // Apply Preset
-  document.querySelector('[data-testid="apply-preset-form"]')?.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const form = e.currentTarget as HTMLFormElement;
-    const fd = new FormData(form);
-    const r = await submitJson('/api/operations/apply-preset', {
-      method: 'POST',
-      body: {
-        name: fd.get('name'),
-        repo_base_dir: fd.get('repo_base_dir') ?? '',
-        dry_run: fd.get('dry_run') ? '1' : '',
-        repo_map_urls: [],
-        repo_map_paths: [],
-      },
     });
-    const data = r.data as { dry_run?: boolean; preview?: string; message?: string };
-    const resultEl = document.querySelector('[data-testid="preset-result"]') as HTMLElement | null;
-    const resultContent = document.querySelector('[data-testid="preset-result-content"]') as HTMLElement | null;
-    if (r.ok) {
-      if (data.dry_run && resultEl && resultContent) {
-        resultContent.textContent = data.preview ?? '(no output)';
-        resultEl.removeAttribute('hidden');
-      }
-      flash(data.message ?? `Preset '${fd.get('name')}' applied.`);
-    } else {
-      if (resultEl && resultContent) {
-        resultContent.textContent = r.error!;
-        resultEl.removeAttribute('hidden');
-      }
-      flash(r.error!, { error: true });
-    }
   });
 </script>

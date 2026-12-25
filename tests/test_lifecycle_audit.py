@@ -841,6 +841,8 @@ def test_all_profiles_audit_gates_owner_drops_and_never_cloned_repo(
 
     n = _repo_entry(report, "never_cloned")
     assert n["next_run"] == "not_cloned"
+    # registered by path: the prediction is the index run's own rule
+    assert any("does not clone it" in note for note in n["attention"]), n["attention"]
 
     ver = _version_entry(report)
     orphans = {x["name"]: x["deferred_for"] for x in ver["orphan_modules"]}
