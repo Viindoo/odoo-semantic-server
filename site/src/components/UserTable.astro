@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // UserTable.astro — renders the users management table (M9 W-UM)
 // Columns: username, email, is_admin badge, is_active toggle, MFA status, api_key_count, created_at, actions, plan cascade.
+import LocalTime from './LocalTime.astro';
 
 export interface UserRow {
   id: number;
@@ -30,11 +31,6 @@ export interface Props {
 }
 
 const { users, plans = [] } = Astro.props;
-
-function fmtDate(ts: string | null | undefined): string {
-  if (!ts) return '—';
-  return ts.slice(0, 16).replace('T', ' ');
-}
 
 // Count active admins for client-side last-admin guard (passed via data attr)
 const adminCount = users.filter((u) => u.is_admin && u.is_active).length;
@@ -134,7 +130,7 @@ const adminCount = users.filter((u) => u.is_admin && u.is_active).length;
 
               <!-- Created at -->
               <td class="px-4 py-3 text-gray-400 text-xs">
-                {fmtDate(user.created_at)}
+                <LocalTime iso={user.created_at} />
               </td>
 
               <!-- Actions -->

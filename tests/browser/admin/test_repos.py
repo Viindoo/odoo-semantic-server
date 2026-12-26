@@ -734,7 +734,7 @@ class TestIndexing:
         _open(page, astro_server, "eager_99")
         # The clone was started; its process does not hold the repository yet.
         page.route("**/api/repos/profiles/*/clone-all", lambda route: route.fulfill(
-            json={"ok": True, "total": 1, "spawned": 1, "short_circuited": 0}))
+            json={"ok": True, "total": 1, "spawned": 1}))
         _menu(page, "profile-menu", "clone-all-button")
         expect(page.get_by_test_id(f"clone-all-status-{pid}")).to_be_visible()
         expect(page.get_by_test_id("index-profile-button")).to_have_count(0)
@@ -785,6 +785,33 @@ class TestIndexing:
             "href", re.compile(r"/admin/operations#job-\d+$"))
         _expect_banner(page, "needs_indexing")
         _assert_not_reloaded(page)
+
+    def test_a_run_that_needs_attention_is_told_with_its_job_and_reason(
+        self, astro_server, db, page, tmp_path
+    ):
+        """The profile is indexed, yet its banner looks different from a clean
+        one and says what to look at."""
+        _repo(db, _profile(db, "clean_99"), "clean", indexed=True, checkout=tmp_path)
+        _repo(db, _profile(db, "noted_99"), "noted", indexed=True, checkout=tmp_path)
+        job = _sql(db, "INSERT INTO indexer_jobs (profile_name, status, error_msg, finished_at)"
+                       " VALUES ('noted_99', 'attention', 'undecidable: 99.0: shared_mod', now())"
+                       " RETURNING id")
+        page.route("**/api/repos/profiles/*/index",
+                   lambda route: route.fulfill(json={"ok": True, "job_id": job}))
+        colour = "e => getComputedStyle(e).backgroundColor"
+        _open(page, astro_server, "clean_99")
+        _expect_banner(page, "indexed")
+        clean = _banner(page).evaluate(colour)
+        _profile_row(page, "noted_99").click()
+        page.get_by_test_id("index-profile-button").click()
+
+        noted = page.get_by_test_id("banner-job-attention")
+        expect(noted).to_contain_text("undecidable: 99.0: shared_mod")
+        expect(noted.get_by_test_id("banner-job-link")).to_have_attribute(
+            "href", f"/admin/operations#job-{job}")
+        expect(page.get_by_test_id("banner-job-failed")).to_have_count(0)
+        _expect_banner(page, "indexed")
+        assert _banner(page).evaluate(colour) != clean
 
     def test_a_run_started_elsewhere_is_shown_and_its_end_too_without_a_reload(
         self, astro_server, db, page, tmp_path
@@ -953,12 +980,16 @@ class TestRepository:
         assert _sql(db, "SELECT head_sha FROM repos WHERE id = %s", (indexed,)) is None
 
     def test_clone_all_pending_shows_its_result(self, astro_server, db, page, tmp_path):
-        """A file:// URL of an existing directory needs no clone: it is done at once."""
+        """The page counts the clones that finished, as the rows report them."""
         pid = _profile(db, "clone_99")
         rid = _repo(db, pid, "clone")
-        _sql(db, "UPDATE repos SET url = %s WHERE id = %s", (f"file://{tmp_path}", rid))
         _open(page, astro_server, "clone_99")
+        page.route("**/api/repos/profiles/*/clone-all", lambda route: route.fulfill(
+            json={"ok": True, "total": 1, "spawned": 1}))
         _menu(page, "profile-menu", "clone-all-button")
+        # What the started clone leaves on the row when it is done.
+        _sql(db, "UPDATE repos SET local_path = %s, clone_status = 'cloned' WHERE id = %s",
+             (str(tmp_path), rid))
         expect(page.get_by_test_id(f"clone-all-status-{pid}")).to_contain_text(
             "1 of 1", timeout=8000)
         expect(page.get_by_test_id(f"repo-clone-status-{rid}")).to_have_attribute(

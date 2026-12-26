@@ -12,7 +12,8 @@ import {
   type WorkspaceProfile,
 } from '../../lib/profileWorkspace';
 import type { JobView } from './useLive';
-import { BTN_PRIMARY, LINK, Time } from './ui';
+import Time from '../Time';
+import { BTN_PRIMARY, LINK } from './ui';
 
 export interface IndexOptions {
   full: boolean;
@@ -194,15 +195,20 @@ export default function StatusBanner({ profile, job, clones, cloning, starting, 
   const attention = repos.filter(hasLifecycleAttention).length;
   const step = banner.kind === 'indexing' && job?.id === banner.run.job_id ? job?.step : null;
   const canIndex = (banner.kind === 'needs_indexing' || banner.kind === 'indexed') && !cloning;
-  const failedJob = job && !isJobLive(job.status) && job.status !== 'done' && banner.kind !== 'indexing'
+  const endedJob = job && !isJobLive(job.status) && job.status !== 'done' && banner.kind !== 'indexing'
     ? job : null;
+  const attentionJob = endedJob?.status === 'attention' ? endedJob : null;
+  const failedJob = attentionJob ? null : endedJob;
+  // Indexed, and something needs a look: never the colour of a clean success.
+  const look = banner.kind === 'indexed' && (attention > 0 || attentionJob)
+    ? LOOK.needs_indexing : LOOK[banner.kind];
 
   return (
     <div
       data-testid="profile-banner"
       data-state={banner.kind}
       role="status"
-      className={`flex flex-wrap items-start gap-x-4 gap-y-3 rounded-xl border px-4 py-3 text-sm ${LOOK[banner.kind]}`}
+      className={`flex flex-wrap items-start gap-x-4 gap-y-3 rounded-xl border px-4 py-3 text-sm ${look}`}
     >
       <div className="flex-1 min-w-[14rem] space-y-1">
         {banner.kind === 'empty' && (
@@ -240,6 +246,17 @@ export default function StatusBanner({ profile, job, clones, cloning, starting, 
             <JobLink id={failedJob.id}>Job #{failedJob.id}</JobLink> ended as {failedJob.status}
             {failedJob.error ? `: ${failedJob.error}` : '.'}
           </p>
+        )}
+        {attentionJob && (
+          <div data-testid="banner-job-attention">
+            <p>
+              <JobLink id={attentionJob.id}>Job #{attentionJob.id}</JobLink> finished, but something
+              needs attention{attentionJob.error ? ':' : '.'}
+            </p>
+            {attentionJob.error && (
+              <p className="mt-1 whitespace-pre-wrap break-words text-xs">{attentionJob.error}</p>
+            )}
+          </div>
         )}
         {clones && clones.total > 0 && (
           <p data-testid={`clone-all-status-${profile.id}`}>

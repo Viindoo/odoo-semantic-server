@@ -184,7 +184,7 @@ def test_index_repo_raises_for_missing_path(
     writer.setup_indexes()
 
     try:
-        with pytest.raises(FileNotFoundError, match="local_path does not exist"):
+        with pytest.raises(FileNotFoundError, match="no checkout to index at"):
             _index_repo(repos[0], writer)
     finally:
         writer.close()

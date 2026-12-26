@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Jobs & Operations: health strip, job history, then the maintenance actions.
 import AdminLayout from '../../layouts/AdminLayout.astro';
+import LocalTime from '../../components/LocalTime.astro';
 import { FASTAPI_BASE } from '../../lib/fastapi';
 
 const cookieHeader = Astro.request.headers.get('cookie') ?? '';
@@ -30,10 +31,6 @@ const latestMigration = [...migrationsData.migrations]
   .sort((a, b) =>
     (a.applied_at ?? '').localeCompare(b.applied_at ?? '') || a.id.localeCompare(b.id))
   .at(-1);
-const migrationsSummary = latestMigration
-  ? `${migrationsData.count} applied, latest ${latestMigration.id}` +
-    (latestMigration.applied_at ? ` (${latestMigration.applied_at.slice(0, 10)})` : '')
-  : `${migrationsData.count} applied`;
 
 // Version list for the dropdowns (data-driven, non-blocking)
 let odooVersions: string[] = [];
@@ -101,8 +98,9 @@ const inlineJson = (value: unknown) => JSON.stringify(value).replace(/</g, '\\u0
       <div>
         <h2 class="text-base font-semibold text-gray-800">Jobs</h2>
         <p class="text-xs text-gray-500 mt-0.5">
-          Jobs started from the Web UI, running ones first, then newest first. Open a job to see why it failed and its log.
-          Runs started from the CLI or the scheduled reindex log to the system journal.
+          Jobs started from the Web UI, running ones first, then newest first. Open a job to see why it failed or what needs attention, and its log.
+          A run started from the CLI prints to its terminal; the scheduled reindex logs to
+          <code>/var/log/odoo-semantic/odoo-semantic-reindex.log</code> on the server.
         </p>
       </div>
       <button
@@ -341,7 +339,7 @@ const inlineJson = (value: unknown) => JSON.stringify(value).replace(/</g, '\\u0
   <details data-testid="migrations-section" class="mb-3 bg-white rounded-xl border border-gray-200 p-4 shadow-sm">
     <summary data-testid="migrations-summary" class="cursor-pointer">
       <h2 class="inline text-sm font-semibold text-gray-800">Database Migrations</h2>
-      <span class="ml-2 text-xs text-gray-500 break-all">{migrationsSummary}</span>
+      <span class="ml-2 text-xs text-gray-500 break-all">{migrationsData.count} applied{latestMigration && <>, latest {latestMigration.id}{latestMigration.applied_at && <> (<LocalTime iso={latestMigration.applied_at} precision="day" />)</>}</>}</span>
     </summary>
     <p class="text-xs text-gray-500 mt-2 mb-2">Read-only. Migrations are applied by the deploy script.</p>
     <div data-testid="migrations-list" class="overflow-x-auto">
@@ -352,14 +350,14 @@ const inlineJson = (value: unknown) => JSON.stringify(value).replace(/</g, '\\u0
           <thead class="bg-gray-50">
             <tr>
               <th class="text-left px-3 py-2 text-xs text-gray-600">Migration ID</th>
-              <th class="text-left px-3 py-2 text-xs text-gray-600">Applied At (UTC)</th>
+              <th class="text-left px-3 py-2 text-xs text-gray-600">Applied at</th>
             </tr>
           </thead>
           <tbody>
             {migrationsData.migrations.map((m) => (
               <tr class="border-t border-gray-100">
                 <td class="px-3 py-2 font-mono text-xs">{m.id}</td>
-                <td class="px-3 py-2 text-xs text-gray-500">{m.applied_at ?? '-'}</td>
+                <td class="px-3 py-2 text-xs text-gray-500"><LocalTime iso={m.applied_at} /></td>
               </tr>
             ))}
           </tbody>
@@ -393,7 +391,8 @@ const inlineJson = (value: unknown) => JSON.stringify(value).replace(/</g, '\\u0
   import { submitJson } from '../../lib/apiClient';
   import { extractApiError } from '../../lib/apiError';
   import { flash } from '../../lib/flash';
-  import { formatTimestamp, isJobLive, jobDuration, jobWhat, type JobRow } from '../../lib/jobs';
+  import { isJobLive, jobDuration, jobStatusView, jobWhat, type JobRow } from '../../lib/jobs';
+  import { formatTimestamp } from '../../lib/time';
 
   // ---- Health strip --------------------------------------------------------
   type DiagnoseCheck = { name: string; status: 'ok' | 'error' | 'skipped'; detail: string };
@@ -453,13 +452,6 @@ const inlineJson = (value: unknown) => JSON.stringify(value).replace(/</g, '\\u0
   });
 
   // ---- Job history ---------------------------------------------------------
-  const jobBadge: Record<string, string> = {
-    queued: 'bg-yellow-100 text-yellow-700',
-    running: 'bg-viindoo-info/10 text-viindoo-info',
-    done: 'bg-green-100 text-green-700',
-    error: 'bg-red-100 text-red-700',
-  };
-
   function el<K extends keyof HTMLElementTagNameMap>(
     tag: K, className = '', text = '',
   ): HTMLElementTagNameMap[K] {
@@ -511,7 +503,8 @@ const inlineJson = (value: unknown) => JSON.stringify(value).replace(/</g, '\\u0
       el('span', 'text-sm font-medium text-gray-800 w-16', `#${job.id}`),
       el('span', 'text-sm text-gray-700 flex-1 min-w-[12rem]', jobWhat(job.profile_name)),
     );
-    const badge = el('span', `text-xs px-2 py-0.5 rounded-full ${jobBadge[job.status] ?? 'bg-gray-100 text-gray-600'}`, job.status);
+    const status = jobStatusView(job.status);
+    const badge = el('span', `text-xs px-2 py-0.5 rounded-full ${status.look}`, status.text);
     badge.setAttribute('data-testid', `job-status-${job.id}`);
     if (job.error_msg) badge.title = job.error_msg;
     const when = el('span', 'text-xs text-gray-500',
@@ -521,7 +514,8 @@ const inlineJson = (value: unknown) => JSON.stringify(value).replace(/</g, '\\u0
 
     const body = el('div', 'px-5 pb-4 space-y-2');
     if (job.error_msg) {
-      const err = el('pre', 'text-xs whitespace-pre-wrap break-words text-red-800 bg-red-50 rounded p-2', job.error_msg);
+      const look = job.status === 'error' ? 'text-red-800 bg-red-50' : 'text-amber-900 bg-amber-50';
+      const err = el('pre', `text-xs whitespace-pre-wrap break-words ${look} rounded p-2`, job.error_msg);
       err.setAttribute('data-testid', `job-error-${job.id}`);
       body.append(err);
     }

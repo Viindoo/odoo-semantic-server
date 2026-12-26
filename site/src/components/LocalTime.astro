@@ -1,0 +1,21 @@
+---
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// A stored time in Astro markup, in the viewer's time zone. The server does not
+// know that zone: it renders labelled UTC and the script rewrites it in place.
+// Inside a React island use components/Time.tsx.
+import { formatUtc, type TimePrecision } from '../lib/time';
+
+interface Props {
+  iso: string | null | undefined;
+  precision?: TimePrecision;
+  /** Shown when there is no time. */
+  empty?: string;
+}
+const { iso, precision = 'minute', empty = '-' } = Astro.props;
+---
+{iso ? <time datetime={iso} data-local-time={precision}>{formatUtc(iso, precision)}</time> : empty}
+<script>
+  import { localizeTimes } from '../lib/time';
+
+  localizeTimes(document);
+</script>

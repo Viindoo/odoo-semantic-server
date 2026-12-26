@@ -6,8 +6,9 @@
   is a deprecated no-op: it logs a deprecation and changes nothing in the run.
 * ``--no-retire`` / ``--allow-mass-retire`` reach the index run.
 * A run whose lifecycle needs attention (tripped gate, undecidable name,
-  reconcile error) exits 3 so the systemd ``OnFailure=`` alert fires, while the
-  job itself is still marked done (the index WAS written).
+  reconcile error) exits 3 so the systemd ``OnFailure=`` alert fires, and its Web
+  UI job ends ``attention`` with that text: neither a clean success nor a failure
+  (the index WAS written).
 """
 import logging
 from unittest.mock import MagicMock
@@ -96,15 +97,16 @@ def test_lifecycle_flags_reach_the_run(captured):
     {"undecidable": ["17.0: shared_mod"]},
     {"errors": ["17.0: reconcile: LifecycleLockTimeout: waited"]},
 ], ids=["gate", "undecidable", "error"])
-def test_lifecycle_trouble_exits_3_but_the_job_is_done(captured, capsys, trouble):
+def test_lifecycle_trouble_exits_3_and_the_job_says_what_needs_attention(captured, capsys, trouble):
     _calls, state, jobs = captured
     state["lifecycle"] = _lifecycle(needs_attention=True, **trouble)
 
     rc = main_mod.main(["index-repo", "--profile", "p1", "--no-embed", "--job-id", "7"])
 
     assert rc == 3
-    assert jobs[-1]["status"] == "done", "the index was written; only the alert fires"
     detail = next(iter(trouble.values()))[0]
+    assert jobs[-1]["status"] == "attention"
+    assert detail in jobs[-1]["error_msg"]
     assert detail in capsys.readouterr().err
 
 

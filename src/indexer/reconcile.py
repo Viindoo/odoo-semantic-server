@@ -72,6 +72,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from src.clone_ops import has_checkout
 from src.db.module_presence import (
     ModulePresenceStore,
     RetireEvidence,
@@ -280,7 +281,7 @@ class PotentialOwners:
       (``why='ships_name'``), or git tracking of the checkout is unavailable
       (not a git work tree, no commit, git refusing it), so the answer is
       unknown and the repo counts as an owner (``why='checkout_unreadable'``);
-    - it was never observed and has no checkout on disk: it cannot ship
+    - it was never observed and has no checkout (``clone_ops.checkout_state``): it cannot ship
       anything until it is cloned, and then its modules are simply added, so
       it never blocks (a never-cloned registration must not hold a version's
       retirements hostage, lane-db concern 1).
@@ -304,8 +305,8 @@ class PotentialOwners:
         """The unsynced repos that may ship *name* at the version.
 
         Rows of ``potential_owners_unsynced`` (repo_id, repo_url,
-        repo_basename, profile_name, head_sha, presence_head_sha, local_path,
-        repo_branch, profile_version) with ``why`` one of
+        repo_basename, profile_name, head_sha, presence_head_sha, url, local_path,
+        clone_status, last_indexed_at, repo_branch, profile_version) with ``why`` one of
         ``POTENTIAL_OWNER_HAD_NAME``, ``POTENTIAL_OWNER_SHIPS_NAME``,
         ``POTENTIAL_OWNER_UNREADABLE``; repos in *exclude_repo_ids* are left out.
         """
@@ -324,8 +325,7 @@ class PotentialOwners:
         return out
 
     def _checkout_verdict(self, row: Mapping, name: str, odoo_version: str) -> str | None:
-        local_path = row.get("local_path")
-        if not local_path or not Path(local_path).is_dir():
+        if not has_checkout(row):
             return None
         repo_id = row["repo_id"]
         if repo_id not in self._tracked:
@@ -378,7 +378,7 @@ def _head_shipped_names(row: Mapping, odoo_version: str) -> set[str] | None:
     from src.indexer.registry import resolve_repo_version
 
     local_path = row.get("local_path")
-    if not local_path or not Path(local_path).is_dir():
+    if not has_checkout(row):
         return None
     repo_version = resolve_repo_version(
         str(local_path), branch=row.get("repo_branch"),

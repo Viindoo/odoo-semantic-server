@@ -5,6 +5,7 @@
 import { useState } from 'react';
 import { flash } from '../../lib/flash';
 import { submitJson } from '../../lib/apiClient';
+import { isJobLive, jobStatusView } from '../../lib/jobs';
 
 type Repo = {
   id: number;
@@ -51,8 +52,7 @@ export default function ReposIsland({ initialProfiles, initialTenants, isAdmin }
   const [indexingId, setIndexingId] = useState<number | null>(null);
   const [deletingId, setDeletingId] = useState<number | null>(null);
 
-  // Index job status per repo id: 'queued' | 'running' | 'done' | 'error'
-  // (matches job_registry._VALID_STATUSES; a new job starts 'queued').
+  // Status of the index job started here, per repo id (lib/jobs JOB_STATUSES).
   // Lets the user see when an index job actually finishes instead of the old
   // fire-and-forget behaviour (C-7). Mirrors the clone_status poll pattern.
   const [indexJobStatus, setIndexJobStatus] = useState<Record<number, string>>({});
@@ -91,8 +91,8 @@ export default function ReposIsland({ initialProfiles, initialTenants, isAdmin }
     }
   }
 
-  // Poll /api/jobs/{id}/status until the index job reaches a terminal state
-  // (done / error / cancelled), then surface the outcome. Reuses the same
+  // Poll /api/jobs/{id}/status until the index job has ended, then surface the
+  // outcome. Reuses the same
   // endpoint + 5s cadence as the clone_status poll so the UI can tell the user
   // when indexing actually completes rather than leaving it fire-and-forget.
   function pollIndexJob(repoId: number, jobId: number) {
@@ -116,10 +116,13 @@ export default function ReposIsland({ initialProfiles, initialTenants, isAdmin }
       consecutiveFailures = 0;
       const status = (r.data as { status?: string }).status ?? 'unknown';
       setIndexJobStatus(prev => ({ ...prev, [repoId]: status }));
-      if (status === 'running' || status === 'queued') {
+      if (isJobLive(status)) {
         setTimeout(tick, 5000);
       } else if (status === 'done') {
         flash('Index completed.');
+      } else if (status === 'attention') {
+        const msg = (r.data as { error_msg?: string }).error_msg;
+        flash(msg ?? 'Index finished, but it needs attention.');
       } else if (status === 'error') {
         const msg = (r.data as { error_msg?: string }).error_msg;
         flash(msg ? `Index failed: ${msg}` : 'Index failed.', { error: true });
@@ -141,7 +144,7 @@ export default function ReposIsland({ initialProfiles, initialTenants, isAdmin }
       const data = r.data as { job_id?: number | null; message?: string };
       flash(data.message ?? 'Index started.');
       if (typeof data.job_id === 'number') {
-        setIndexJobStatus(prev => ({ ...prev, [repoId]: 'running' }));
+        setIndexJobStatus(prev => ({ ...prev, [repoId]: 'queued' }));
         pollIndexJob(repoId, data.job_id);
       }
     } else {
@@ -341,28 +344,16 @@ export default function ReposIsland({ initialProfiles, initialTenants, isAdmin }
                             <span
                               data-testid={`index-job-status-${repo.id}`}
                               data-status={indexJobStatus[repo.id]}
-                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium ${
-                                indexJobStatus[repo.id] === 'done'
-                                  ? 'bg-green-100 text-green-800'
-                                  : indexJobStatus[repo.id] === 'error'
-                                  ? 'bg-red-100 text-red-800'
-                                  : 'bg-blue-100 text-blue-800'
-                              }`}
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium ${jobStatusView(indexJobStatus[repo.id]).look}`}
                             >
-                              {indexJobStatus[repo.id] === 'done'
-                                ? 'Indexed'
-                                : indexJobStatus[repo.id] === 'error'
-                                ? 'Index failed'
-                                : 'Indexing…'}
+                              {jobStatusView(indexJobStatus[repo.id]).index}
                             </span>
                           )}
                           <button
                             type="button"
                             onClick={() => handleIndex(repo.id)}
                             disabled={
-                              indexingId === repo.id ||
-                              indexJobStatus[repo.id] === 'running' ||
-                              indexJobStatus[repo.id] === 'queued'
+                              indexingId === repo.id || isJobLive(indexJobStatus[repo.id])
                             }
                             data-testid={`index-repo-button-${repo.id}`}
                             title={`Index every repository of profile ${(repo as unknown as { profileName: string }).profileName} (one job for the whole profile)`}

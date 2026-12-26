@@ -156,7 +156,9 @@ async def create_profile(
     try:
         from src.db.pg import repo_store
 
-        profile_id = repo_store().add_profile(
+        # Waits while its parent profile is being deleted: off the event loop.
+        profile_id = await run_in_threadpool(
+            repo_store().add_profile,
             name=body.name,
             odoo_version=body.version,
             description=body.description,
@@ -209,7 +211,10 @@ async def set_profile_parent(
         )
         from src.db.pg import repo_store
 
-        changed = repo_store().set_profile_parent(profile_id, body.parent_id)
+        # Waits while either profile is being deleted: off the event loop.
+        changed = await run_in_threadpool(
+            repo_store().set_profile_parent, profile_id, body.parent_id,
+        )
         # WG-3t T4: re-parenting alters the ancestor chain → shared scope changes.
         if changed:
             from src.mcp.session import invalidate_allowed_profiles
@@ -354,11 +359,13 @@ async def delete_profile(
     under the profile, per-repo and per-version locks BEFORE the profile row
     (and, by FK cascade, its repos) is deleted. Modules another profile still
     ships keep their node; the rest are retired with this profile's
-    embeddings. 409 (nothing changed) when a lock is not obtained within
-    ``WEBUI_LIFECYCLE_LOCK_WAIT_SECONDS``.
+    embeddings. 409 and nothing changed (Postgres, graph, embeddings) when
+    other profiles inherit from it (``children`` names them), or when a lock is
+    not obtained within ``WEBUI_LIFECYCLE_LOCK_WAIT_SECONDS``.
     """
     # Resolve the removal helper through the repos namespace at call time so the
     # test patch surface (src.web_ui.routes.repos._*) keeps working.
+    from src.db.exceptions import ProfileHasChildrenError
     from src.web_ui.routes import repos
 
     try:
@@ -383,11 +390,13 @@ async def delete_profile(
             )
 
         repos_for_profile = repo_store().get_repos_for_profile_by_id(profile_id)
+        deletion = repo_store().profile_deletion(profile_id)
         result, summary = await run_in_threadpool(
             repos._remove_repos_through_ledger,
             repos_for_profile,
             profile_name=profile_name,
-            pg_delete=lambda: repo_store().delete_profile(profile_id),
+            guard=deletion,
+            pg_delete=deletion.delete,
         )
         repo_count = len(result["repos"])
 
@@ -396,6 +405,10 @@ async def delete_profile(
         from src.mcp.session import invalidate_allowed_profiles
         invalidate_allowed_profiles()
 
+    except ProfileHasChildrenError as e:
+        return JSONResponse(
+            _json_safe({"error": str(e), "children": e.children}), status_code=409,
+        )
     except repos.RemovalBusy as e:
         return JSONResponse(
             _json_safe({"error": str(e)}),
@@ -403,6 +416,9 @@ async def delete_profile(
             headers={"Retry-After": "60"},
         )
     except Exception as e:
+        if isinstance(e, ValueError) and repo_store().get_profile_by_id(profile_id) is None:
+            # Deleted by somebody else while this waited for it.
+            return JSONResponse(_json_safe({"error": "Profile not found."}), status_code=404)
         _logger.warning("Delete profile %s failed: %s", profile_id, e)
         return JSONResponse(_json_safe({"error": f"Delete failed: {e}"}), status_code=500)
 

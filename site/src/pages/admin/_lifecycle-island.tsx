@@ -4,6 +4,7 @@
 // There is deliberately no approve / retire control: nothing here needs approval.
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { submitJson } from '../../lib/apiClient';
+import Time from '../../components/Time';
 import {
   REPO_HEALTH_TEXT,
   ageText,
@@ -35,12 +36,6 @@ const HEALTH_BADGE: Record<RepoHealth, string> = {
   never_indexed: 'bg-gray-100 text-gray-600',
   ok: 'bg-green-100 text-green-700',
 };
-
-function formatTime(iso: string | null | undefined): string {
-  if (!iso) return '-';
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
-}
 
 async function fetchAudit(version: string, start: boolean, force = false) {
   const url = `/api/admin/lifecycle/audit/${encodeURIComponent(version)}${force ? '?force=true' : ''}`;
@@ -106,7 +101,7 @@ function RepoCard({ repo }: { repo: LifecycleRepo }) {
       {(repo.lifecycle_attention || repo.lifecycle_attention_at) && (
         <div className="mt-2 text-xs bg-amber-50 border border-amber-200 text-amber-900 rounded-lg px-3 py-2 break-words">
           <span className="font-semibold">Last run said</span>
-          {repo.lifecycle_attention_at && <span> ({formatTime(repo.lifecycle_attention_at)})</span>}:{' '}
+          {repo.lifecycle_attention_at && <span> (<Time iso={repo.lifecycle_attention_at} />)</span>}:{' '}
           {repo.lifecycle_attention ?? 'attention recorded'}
         </div>
       )}
@@ -137,7 +132,7 @@ function Retirements({ version }: { version: LifecycleVersion }) {
               <div className="flex flex-wrap gap-x-2">
                 <span className="font-mono font-medium text-gray-900">{r.name}</span>
                 <span className="text-gray-500">{r.repo_basename ?? 'deleted repo'} ({r.profile_name})</span>
-                <span className="text-gray-400">{formatTime(r.state_changed_at)}</span>
+                <span className="text-gray-400"><Time iso={r.state_changed_at} /></span>
               </div>
               <div className="text-gray-600 break-words">
                 {retireReasonText(r.retire_reason)}
@@ -340,7 +335,7 @@ function VersionPanel({ version, repos }: { version: LifecycleVersion; repos: Li
         </div>
         <Explain>
           Computed by the same dry-run audit as the weekly check (lifecycle-audit, writes nothing).
-          {snap?.finished_at ? ` Last computed ${ageText(snap.age_seconds) ?? formatTime(snap.finished_at)}.` : ''}
+          {snap?.finished_at && <> Last computed {ageText(snap.age_seconds) ?? <Time iso={snap.finished_at} />}.</>}
           {snap?.running_version && snap.running_version !== version.odoo_version
             ? ` Waiting for the audit of ${snap.running_version} to finish (one at a time).` : ''}
           {snap?.state === 'running' ? ' Running now; this can take a few minutes.' : ''}

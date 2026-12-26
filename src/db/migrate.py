@@ -51,7 +51,7 @@ CREATE TABLE IF NOT EXISTS profiles (
     name         TEXT UNIQUE NOT NULL,
     odoo_version TEXT NOT NULL,
     description  TEXT,
-    created_at   TIMESTAMP DEFAULT NOW()
+    created_at   TIMESTAMPTZ DEFAULT NOW()
 );
 
 -- M8: parent_profile_id self-FK for delta-repo hierarchy (idempotent ALTER for
@@ -69,10 +69,10 @@ CREATE TABLE IF NOT EXISTS repos (
     branch          TEXT NOT NULL,
     local_path      TEXT NOT NULL,
     status          TEXT DEFAULT 'pending',
-    last_indexed_at TIMESTAMP,
+    last_indexed_at TIMESTAMPTZ,
     head_sha        TEXT,
     error_msg       TEXT,
-    created_at      TIMESTAMP DEFAULT NOW(),
+    created_at      TIMESTAMPTZ DEFAULT NOW(),
     UNIQUE (url, branch)
 );
 
@@ -117,7 +117,7 @@ CREATE TABLE IF NOT EXISTS embeddings (
     chunk_idx      INTEGER NOT NULL DEFAULT 0,
     content        TEXT NOT NULL,
     vec            vector({dim}) NOT NULL,
-    indexed_at     TIMESTAMP DEFAULT NOW(),
+    indexed_at     TIMESTAMPTZ DEFAULT NOW(),
     embedding_model TEXT,
     embedding_dim   INT,
     CONSTRAINT ux_embeddings_chunk
@@ -162,8 +162,8 @@ CREATE TABLE IF NOT EXISTS api_keys (
     key_hash     TEXT UNIQUE NOT NULL,
     key_prefix   TEXT NOT NULL,
     active       BOOLEAN DEFAULT TRUE,
-    created_at   TIMESTAMP DEFAULT NOW(),
-    last_used_at TIMESTAMP
+    created_at   TIMESTAMPTZ DEFAULT NOW(),
+    last_used_at TIMESTAMPTZ
 );
 
 CREATE TABLE IF NOT EXISTS ssh_key_pairs (
@@ -172,14 +172,14 @@ CREATE TABLE IF NOT EXISTS ssh_key_pairs (
     public_key            TEXT NOT NULL,
     private_key_encrypted TEXT NOT NULL,
     key_version           INTEGER NOT NULL DEFAULT 1,
-    created_at            TIMESTAMP DEFAULT NOW()
+    created_at            TIMESTAMPTZ DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS usage_log (
     id           BIGSERIAL PRIMARY KEY,
     api_key_id   INTEGER REFERENCES api_keys(id) ON DELETE SET NULL,
     tool_name    TEXT NOT NULL,
-    called_at    TIMESTAMP DEFAULT NOW(),
+    called_at    TIMESTAMPTZ DEFAULT NOW(),
     response_ms  INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_usage_log_api_key ON usage_log(api_key_id);
@@ -203,7 +203,7 @@ CREATE TABLE IF NOT EXISTS indexer_jobs (
     id           SERIAL PRIMARY KEY,
     profile_name TEXT NOT NULL,
     status       TEXT NOT NULL DEFAULT 'queued'
-                  CHECK (status IN ('queued','running','done','error')),
+                  CHECK (status IN ('queued','running','done','attention','error')),
     pid          INTEGER,
     started_at   TIMESTAMPTZ,
     finished_at  TIMESTAMPTZ,

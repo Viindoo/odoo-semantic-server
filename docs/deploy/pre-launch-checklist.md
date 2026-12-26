@@ -224,7 +224,7 @@ Verify cross-vendor adapter files are accessible and persona skills are document
 <!-- not verified 2026-05-16: ls /etc/cron.d/odoo-semantic-reindex → No such file or directory; cron job not installed -->
 - [ ] Chạy thủ công 1 lần để verify: `sudo -u odoo-semantic ODOO_SEMANTIC_CONF=/etc/odoo-semantic/odoo-semantic.conf /home/odoo-semantic/.venv/odoo-semantic-mcp/bin/python -m src.indexer index-repo --all` → exit 0 **(admin SSH verify)**
 <!-- not verified 2026-05-16: requires write execution (indexer run), defer to admin -->
-- [ ] Log ghi được: `tail /var/log/odoo-semantic-reindex.log` → có output **(admin SSH verify)**
+- [ ] Log ghi được: `tail /var/log/odoo-semantic/odoo-semantic-reindex.log` → có output **(admin SSH verify)**
 <!-- not verified 2026-05-16: depends on §9.1 (cron not installed) and §9.2 (indexer not run) -->
 
 ---

@@ -39,16 +39,12 @@ async def clone_all_pending(
     clone (``checkout`` = 'missing' in the listing): never one whose directory
     is there, one registered by path, or one being cloned now.
 
-    file:// URLs pointing to existing local directories are short-circuited
-    (marked 'cloned' inline without spawning a subprocess). All other repos
-    have a ``src.cloner`` subprocess spawned in a background thread, mirroring
-    the single-repo clone flow.
+    Each gets a ``src.cloner`` subprocess, mirroring the single-repo clone flow:
+    whether its URL may be cloned at all is decided there
+    (``git_utils.git_host_problem``).
 
-    Returns JSON: { ok, profile_id, spawned, short_circuited, total }.
+    Returns JSON: { ok, profile_id, spawned, total }.
     """
-    from pathlib import Path
-    from urllib.parse import urlparse
-
     from src.clone_ops import CHECKOUT_MISSING
     from src.web_ui.helpers.index_runs import checkout_states
     from src.web_ui.helpers.subprocess_runner import spawn_cloner
@@ -71,36 +67,14 @@ async def clone_all_pending(
                 "ok": True,
                 "profile_id": profile_id,
                 "spawned": 0,
-                "short_circuited": 0,
                 "total": 0,
                 "message": "No pending repos to clone.",
             }))
 
-        short_circuited = 0
         spawned = 0
 
         for r in repos:
             repo_id: int = r["id"]
-            url: str = r.get("url", "")
-
-            # Short-circuit file:// URLs with existing local directory
-            parsed = urlparse(url)
-            if parsed.scheme == "file":
-                local_path = (
-                    parsed.netloc + parsed.path if parsed.netloc else parsed.path
-                )
-                if Path(local_path).is_dir():
-                    try:
-                        repo_store().update_repo_local_path(repo_id, local_path)
-                        repo_store().set_clone_status(repo_id, "cloned")
-                        short_circuited += 1
-                    except Exception as e:
-                        _logger.warning(
-                            "clone-all: short-circuit failed for repo id=%s: %s",
-                            repo_id,
-                            e,
-                        )
-                    continue
 
             # Spawn the cloner (detached, logged to the repo's clone log)
             try:
@@ -120,8 +94,7 @@ async def clone_all_pending(
         "ok": True,
         "profile_id": profile_id,
         "spawned": spawned,
-        "short_circuited": short_circuited,
-        "total": spawned + short_circuited,
+        "total": spawned,
     }))
 
 
@@ -213,7 +186,7 @@ def _max_workers_or_refusal(value: str) -> int | JSONResponse:
 
 def _git_operation_refusal(repos: list[dict]) -> JSONResponse | None:
     """409 while a clone or fetch of one of *repos* is running: a run started
-    now would skip that repo and still end as done."""
+    now would wait for it, holding the profile's index lock meanwhile."""
     from src.web_ui.helpers.index_runs import repo_in_git_operation
 
     repo = repo_in_git_operation(repos)

@@ -239,27 +239,25 @@ def _make_repo(repo_id: int, url: str, clone_status: str = "manual"):
     }
 
 
-def test_clone_profile_short_circuits_existing_file_paths(tmp_path):
-    """file:// URL pointing to an existing directory → clone_status='cloned', no subprocess."""
+def test_clone_profile_leaves_file_urls_to_the_cloner(tmp_path):
+    """The cloner asks which hosts are allowed; nothing is recorded around it."""
     from unittest.mock import MagicMock, patch
 
     from src.manager.__main__ import _cmd_clone_profile
 
-    repo = _make_repo(1, f"file://{tmp_path}")
     store = MagicMock()
-    store.get_repos_for_profile.return_value = [repo]
+    store.get_repos_for_profile.return_value = [_make_repo(1, f"file://{tmp_path}")]
 
     with (
-        patch("src.db.pg.repo_store", return_value=store),
         patch("src.manager.__main__.repo_store", return_value=store),
-        patch("subprocess.run") as mock_subproc,
+        patch("subprocess.run", return_value=MagicMock(returncode=2, stderr=b"no")) as cloner,
     ):
         rc = _cmd_clone_profile(_make_args(), conn=None)
 
-    assert rc == 0
-    store.update_repo_local_path.assert_called_once_with(1, str(tmp_path))
-    store.set_clone_status.assert_called_once_with(1, "cloned")
-    mock_subproc.assert_not_called()
+    assert rc == 1
+    assert cloner.call_args.args[0][-3:] == ["src.cloner", "--repo-id", "1"]
+    store.update_repo_local_path.assert_not_called()
+    store.set_clone_status.assert_not_called()
 
 
 def test_clone_profile_skips_already_cloned(tmp_path):

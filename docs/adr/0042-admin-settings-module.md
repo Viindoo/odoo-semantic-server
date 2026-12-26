@@ -81,7 +81,7 @@ Other categories defer to Phase 2.
 - TTL polling cache invalidation
 - 15 Tier-1 settings refactored (incl. the 6 quota.* settings) plus plans CRUD
 - Seeded data: EE modules + patterns CRUD
-- Live SSOT for the settings catalogue: `src/settings_registry.py` (the catalogue has since grown to 18 non-billing Tier-1 / 29 total entries post-ADR-0043 + PR #223/#225; this ADR documents the state at ship time)
+- Live SSOT for the settings catalogue: `src/settings_registry.py` (the catalogue has since grown to 19 non-billing Tier-1 / 30 total entries post-ADR-0043 + PR #223/#225 + ADR-0035 D7; this ADR documents the state at ship time)
 
 **Phase 2 (deferred):**
 - Tenant scope cho all categories (multi-tenant policy isolation)

@@ -92,27 +92,63 @@ Cloner process:
 The batch add (`POST /api/repos/profiles/{id}/repos`) spawns no cloner. Its rows are
 `clone_status='manual'` at the managed clone directory (D8), and the profile's next index
 run clones them (`pipeline_repo._ensure_repo_checkout`), one per run worker. A cloner per
-row would hold the per-repo git locks while that run starts, and the run skips a locked
-repo.
+row would hold the per-repo git locks that run then waits for.
 
-For the same reason no Web UI index start (repo, profile, index-all, reset-embed) is
+An index run that finds a repository's git lock held waits for it, as long as one git command
+may run (setting `indexer.git_clone_timeout_seconds`), and then indexes the repository. When
+the wait runs out the repository is reported as not indexed (`unavailable_repos`, exit 3).
+
+So that a run does not start by waiting, no Web UI index start (repo, profile, index-all, reset-embed) is
 accepted while a clone or fetch holds the git lock of a repository it would index (HTTP
 409). The lock is read from `pg_locks`, not from `clone_status`: a cloner that died leaves
-`pending` behind and holds nothing.
+`pending` behind and holds nothing. (A cloner that has not taken its lock yet is not seen;
+the run's own wait covers it.)
 
 Whether a row has a checkout, and whether OSM makes one, has one answer:
-`clone_ops.checkout_state(local_path, clone_status)`, read from the disk by the index run,
-clone-all, `clone-profile`, the lifecycle audit and the repo listing (field `checkout`,
+`clone_ops.checkout_state` of the `repos` row, read by the index run, clone-all,
+`clone-profile`, the lifecycle audit and reconcile, and the repo listing (field `checkout`,
 which adds `cloning` while the repo's git lock is held):
 
-- `present` - a directory is at `local_path`;
+- `present` - there is one: a directory registered by path, or, in the clones base, a clone of
+  the URL the row has now in the directory the row records as its own (below);
 - `missing` - none, and the next index run or clone-all clones it: `local_path` is inside the
-  clones base (under any profile name) or empty, and `clone_status` is not `cloned`;
+  clones base (under any profile name) or empty, and the row does not record the directory as
+  its own, or the clone there is of another URL (the row was edited);
 - `unavailable` - none, and OSM does not clone it by itself: a `cloned` checkout that vanished
   (a missing mount must not be replaced), or a path registered by hand that is not there.
   `python -m src.cloner --repo-id N` clones it on demand.
 
-`clone_status` records how the last clone ended; it does not say what is on disk.
+**Whose directory it is.** `local_path` alone proves nothing: a registration writes the
+directory the clone will go to, and under a freed profile name one may be there that was cloned
+with another repository's key. A row records the directory as its own once it has used it: its
+clone finished there (`clone_status` `cloned`) or it was indexed from there (`last_indexed_at`).
+The second holds whatever the last attempt left in `clone_status`, so a checkout in use is never
+given up because a fetch failed. When two rows record one directory it belongs to the one
+registered first.
+
+**Making a clone.** git clones into `<repo id>:cloning` next to the clone directory (no
+repository can have a `:` in its directory name), and the finished clone is moved into place, so
+a clone directory never holds half a clone. What was there is moved aside (`<repo id>:replaced`)
+and deleted after the move: the clone of a URL the row no longer has, or a directory no row
+records. A clone that fails changes nothing on disk. The disk needs room for a second copy of
+that one repository meanwhile. What a killed clone left is deleted by the repository's next clone
+or fetch, under its lock. A directory another row records is never touched: the clone is refused
+with one line. Only plain directories of the clones base are ever replaced; a symlink or a
+checkout registered by path never is. `apply-preset` registers a path inside the clones base as
+`cloned`.
+
+**After an edit.** Another URL is another clone: the next index run (or clone-all) makes it, at
+the directory the new URL names; once it is there and recorded, the directory the row recorded
+before under another name is deleted, unless another row records it. Another
+branch is fetched into the clone by the next index run (ADR-0035 D4); until a fetch of it
+succeeds the repository is reported unavailable, because what is on disk is the previous
+branch.
+
+The next index is a full one. The edit clears `repos.head_sha`, and so does whoever brings
+another URL or branch into the checkout (index run or cloner) of a row whose `head_sha` was still
+set. Only an index run that succeeded for the URL and branch the row has at that moment writes it
+again and marks the row indexed, so failed runs, a switch made by the cloner or an edit during a run cannot turn it into an
+incremental one. Cloning a vanished checkout of an unedited row again keeps `head_sha`.
 
 Whoever clones or fetches a repo (spawned cloner, index run, command line) reports a failure
 the same way: `clone_ops.failure_reason` is one line in git's or ssh's own words (no exit
@@ -151,9 +187,7 @@ Configurable via `[clones] base_dir` in `odoo-semantic.conf`. Prevents nested re
 is refused (`default_clone_dir` raises), so every clone directory lies inside its
 profile's directory.
 
-Computing a clone path creates nothing. In the clones base an empty directory, or the leftover
-of a killed clone (a lone `.git` with no commit, which has no fetch refspec and cannot be
-refreshed), is not a checkout; the next clone removes it under the repo and directory locks.
+Computing a clone path creates nothing. A finished clone replaces what is in its directory (D6).
 
 A profile holds one repository per clone directory: two repos on one checkout would index
 and reset each other. `RepoStore.add_repo` and `update_repo` (URL change) refuse the
@@ -164,8 +198,9 @@ directory is the other repo's `local_path` or where the cloner would put it.
 
 The add, batch add and edit endpoints accept one rule, `git_utils.repo_url_problem`:
 `https://host/path`, `http://host/path`, `ssh://[user@]host/path` or `git@host:path`,
-without spaces or control characters, with a host, a path and a repository name. A local
-path, `file://` or a string git would read as an option is refused, for admins too.
+without spaces or control characters, with a path, a repository name and a host OSM clones
+from (setting `indexer.git_allowed_hosts`, ADR-0035 D7). An edit that keeps the stored URL is
+not judged again. A local path, `file://` or a string git would read as an option is refused, for admins too.
 `git clone` receives the URL after `--`. CLI commands that register a checkout by path
 are not subject to this rule.
 

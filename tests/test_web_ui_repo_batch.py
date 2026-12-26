@@ -11,6 +11,11 @@ rules protected:
   an admin choice and server-resolved for everyone else.
 * Every Web registration (add, batch add, edit) takes only a remote git URL the
   server can clone safely; anything else is refused and nothing is stored.
+* ... and only one on a host of the setting ``indexer.git_allowed_hosts``: the
+  server must not be made to talk to its own network. An admin's edit of the
+  setting takes effect at once.
+* A request that has to wait for a profile (it is being deleted, which takes as
+  long as removing its modules) leaves the server free for every other request.
 * A profile holds one repository per clone directory.
 * The batch starts no clone (the next index run clones its rows, so they do not
   race it for the git locks) and does its work off the event loop; the single
@@ -22,13 +27,14 @@ rules protected:
 * No Web UI index start while a clone of one of the profile's repositories is
   really running (its git lock is held); a clone that died blocks nothing.
 * The listing says what each checkout is (present, missing, unavailable,
-  cloning) from disk and locks, and clone-all clones exactly the missing ones -
+  cloning) from the row, the disk and the locks, and clone-all clones exactly the missing ones -
   never a checkout that is there or one registered by path.
 """
 from __future__ import annotations
 
 import asyncio
 import os
+import threading
 import unittest.mock as mock
 from contextlib import contextmanager
 
@@ -40,6 +46,7 @@ from src.db.migrate import run_migrations
 from src.web_ui.app import create_app
 from src.web_ui.auth import hash_password
 from tests._profile_lock import profile_lock_session
+from tests.conftest import get_test_dsn
 
 pytestmark = pytest.mark.postgres
 
@@ -86,9 +93,11 @@ def _tenant(conn, name: str, member_id: int | None = None) -> int:
 
 
 @pytest.fixture
-def world(clean_pg):
-    """Migrated database with an admin, a member of tenant ``t1``, and ``t2``."""
+def world(clean_pg, allow_git_hosts):
+    """Migrated database with an admin, a member of tenant ``t1``, and ``t2``;
+    OSM clones from ``example.invalid``."""
     run_migrations(clean_pg)
+    allow_git_hosts("example.invalid")
     _user(clean_pg, "rb_admin", admin=True)
     member = _user(clean_pg, "rb_member", admin=False)
     return {
@@ -282,9 +291,12 @@ async def test_the_single_add_clones_an_ssh_url_at_once_and_no_other(world, pope
 
 
 @pytest.mark.asyncio
-async def test_the_next_index_run_clones_what_a_batch_added(world, popen):
+async def test_the_next_index_run_clones_what_a_batch_added(
+    world, popen, tmp_path, monkeypatch,
+):
     from src.indexer import pipeline_repo
 
+    monkeypatch.setenv("HOME", str(tmp_path))  # the clones folder
     pid = _profile("rb_run")
     key = _key("rb-run")
     async with await _as("rb_admin") as c:
@@ -293,13 +305,17 @@ async def test_the_next_index_run_clones_what_a_batch_added(world, popen):
     (row,) = _stored(pid)
     assert not os.path.isdir(row["local_path"])
 
-    with mock.patch("src.clone_ops.clone_repo") as clone:
+    def made(_url, _branch, target_dir, **_kwargs):
+        target_dir.mkdir(parents=True)
+
+    with mock.patch("src.clone_ops.clone_repo", side_effect=made) as clone:
         pipeline_repo._ensure_repo_checkout(
             dict(row), world["pg"], refresh=True, profile_name="rb_run")
 
     assert clone.call_args.args[0] == HTTPS_A
-    assert str(clone.call_args.args[2]) == row["local_path"]
-    assert _stored(pid)[0]["clone_status"] == "cloned"
+    assert os.path.isdir(row["local_path"])
+    (stored,) = _stored(pid)
+    assert (stored["local_path"], stored["clone_status"]) == (row["local_path"], "cloned")
 
 
 @pytest.mark.asyncio
@@ -531,6 +547,85 @@ async def test_an_unsafe_url_is_refused_by_every_web_registration(world, popen, 
     popen.assert_not_called()
 
 
+SETTING = "indexer.git_allowed_hosts"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host", [
+    "127.0.0.1:8003", "localhost", "[::1]", "169.254.169.254", "10.0.0.5", "git.corp",
+    "github.com.example.net",
+])
+@pytest.mark.parametrize("url", [
+    "http://{}/org/addons.git", "https://{}/org/addons.git", "ssh://git@{}/org/addons.git",
+])
+async def test_a_member_cannot_make_the_server_clone_from_another_host(
+    world, popen, allow_git_hosts, host, url,
+):
+    url, member = url.format(host), "rb_member"
+    allow_git_hosts("github.com")
+    _key("shared")
+    pid = _profile("rb_hosts", tenant_id=world["t1"])
+    good = "https://github.com/org/addons.git"
+    async with await _as(member) as c:
+        single = await c.post("/api/repos/repos", json={
+            "profile": "rb_hosts", "url": url, "branch": "17.0"})
+        batch = await c.post(f"/api/repos/profiles/{pid}/repos", json={
+            "branch": "17.0", "repos": [{"url": url}, {"url": good}]})
+        (kept,) = _stored(pid)
+        edited = await c.patch(f"/api/repos/repos/{kept['id']}", json={"url": url})
+
+    refused, added = batch.json()["results"]
+    assert (refused["status"], added["status"]) == ("invalid", "added")
+    assert SETTING in refused["error"] and "\n" not in refused["error"]
+    for resp in (single, edited):
+        assert resp.status_code == 400, resp.text
+        assert resp.json()["error"] == refused["error"]
+    assert [r["url"] for r in _stored(pid)] == [good]
+    popen.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_an_admin_opens_and_closes_a_host_with_the_setting(world, popen, monkeypatch):
+    from src.settings import invalidate_all
+
+    invalidate_all()  # no row: the default hosts
+    _profile("rb_setting")
+    with monkeypatch.context() as m:
+        m.setenv("WEBUI_AUTH_DISABLED", "1")  # the admin's MFA is not the subject
+        async with _client(create_app()) as c:
+            async def add(url):
+                return await c.post("/api/repos/repos", json={
+                    "profile": "rb_setting", "url": url, "branch": "17.0"})
+
+            async def allow(*hosts):
+                return await c.patch(f"/api/admin/settings/{SETTING}",
+                                     json={"value": list(hosts), "reason": "test"})
+
+            assert (await add("https://git.corp/org/one.git")).status_code == 400
+            assert (await allow("https://git.corp/")).status_code == 422
+            assert (await allow("github.com", "Git.Corp")).status_code == 200
+            assert (await add("https://git.corp/org/one.git")).status_code == 200
+            assert (await allow("github.com")).status_code == 200
+            assert (await add("https://git.corp/org/two.git")).status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_a_repository_on_a_closed_host_can_still_get_another_branch(
+    world, popen, allow_git_hosts,
+):
+    """The edit form sends the URL back unchanged."""
+    pid = _profile("rb_closed")
+    rid = _repo(pid, "edited")
+    (repo,) = _stored(pid)
+    allow_git_hosts("github.com")
+    async with await _as("rb_admin") as c:
+        resp = await c.patch(f"/api/repos/repos/{rid}",
+                             json={"url": repo["url"], "branch": "16.0"})
+
+    assert resp.status_code == 200, resp.text
+    assert _stored(pid)[0]["branch"] == "16.0"
+
+
 @pytest.mark.asyncio
 async def test_an_edit_stores_stripped_values_and_refuses_an_empty_branch(world, popen):
     pid = _profile("rb_edit")
@@ -544,6 +639,90 @@ async def test_an_edit_stores_stripped_values_and_refuses_an_empty_branch(world,
     assert edited.status_code == 200, edited.text
     (repo,) = _stored(pid)
     assert (repo["url"], repo["branch"]) == (HTTPS_B, "16.0")
+
+
+# --- a profile somebody else holds ----------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method,path,body", [
+    ("POST", "/api/repos/repos",
+     {"profile": "rb_held", "url": HTTPS_B, "branch": "17.0"}),
+    ("POST", "/api/repos/profiles/{profile}/repos",
+     {"branch": "17.0", "repos": [{"url": HTTPS_B}]}),
+    ("PATCH", "/api/repos/repos/{repo}", {"url": HTTPS_B}),
+    ("PATCH", "/api/repos/profiles/{profile}", {"name": "rb_held_2"}),
+    ("PATCH", "/api/profiles/{profile}/tenant", {"tenant_id": None, "confirm_shared": True}),
+    ("PATCH", "/api/repos/{repo}/tenant", {"tenant_id": None}),
+    ("POST", "/api/repos/profiles",
+     {"name": "rb_child", "version": "17.0", "parent_id": "{profile}", "shared": True}),
+])
+async def test_a_request_waiting_for_a_profile_lets_the_others_through(
+    world, popen, method, path, body,
+):
+    pid = _profile("rb_held")
+    rid = _repo(pid, "alpha")
+    path = path.format(profile=pid, repo=rid)
+    body = {k: pid if v == "{profile}" else v for k, v in body.items()}
+    released = threading.Event()
+    holder = psycopg2.connect(get_test_dsn())
+    with holder.cursor() as cur:
+        cur.execute("SELECT 1 FROM profiles WHERE id = %s FOR UPDATE", (pid,))
+
+    def release():
+        released.set()
+        holder.rollback()
+
+    # On a thread: a handler that blocks the event loop must not hang the test.
+    timer = threading.Timer(4, release)
+    try:
+        async with await _as("rb_admin") as c:
+            timer.start()
+            waiting = asyncio.create_task(c.request(method, path, json=body))
+            await asyncio.sleep(0.5)
+            other = await c.get("/api/repos/ssh-keys-list")
+            assert other.status_code == 200
+            assert not released.is_set(), "the other request had to wait for the profile"
+            assert not waiting.done(), "precondition: this request waits for the profile"
+            done = await waiting
+        assert done.status_code < 500, done.text
+    finally:
+        timer.cancel()
+        holder.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method,path,body", [
+    ("POST", "/api/repos/repos",
+     {"profile": "rb_gone", "url": HTTPS_B, "branch": "17.0"}),
+    ("PATCH", "/api/repos/repos/{repo}", {"url": HTTPS_B}),
+    ("PATCH", "/api/repos/repos/{repo}", {"branch": "16.0"}),
+    ("PATCH", "/api/repos/profiles/{profile}", {"name": "rb_gone_2"}),
+    ("PATCH", "/api/repos/profiles/{profile}/parent", {"parent_id": None}),
+    ("PATCH", "/api/profiles/{profile}/tenant", {"tenant_id": None, "confirm_shared": True}),
+    ("PATCH", "/api/repos/{repo}/tenant", {"tenant_id": None}),
+    ("DELETE", "/api/repos/profiles/{profile}", None),
+])
+async def test_a_request_whose_profile_is_deleted_while_it_waits_says_not_found(
+    world, popen, method, path, body,
+):
+    pid = _profile("rb_gone")
+    rid = _repo(pid, "alpha")
+    holder = psycopg2.connect(get_test_dsn())
+    try:
+        with holder.cursor() as cur:  # what a deletion of the profile does
+            cur.execute("SELECT 1 FROM profiles WHERE id = %s FOR UPDATE", (pid,))
+            cur.execute("DELETE FROM profiles WHERE id = %s", (pid,))
+        async with await _as("rb_admin") as c:
+            timer = threading.Timer(1.5, holder.commit)
+            timer.start()
+            resp = await c.request(method, path.format(profile=pid, repo=rid), json=body)
+            timer.join()
+    finally:
+        holder.close()
+
+    assert resp.status_code == 404, resp.text
+    assert "not found" in resp.text.lower()
 
 
 # --- one repository per clone directory ----------------------------------------

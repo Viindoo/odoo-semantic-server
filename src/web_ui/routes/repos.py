@@ -35,6 +35,7 @@ correctly. The original prefix "/api/repos" caused 404s for those paths.
 import logging
 import subprocess  # noqa: F401  (kept: tests patch repos.subprocess.Popen — shared singleton)
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 
 from fastapi import APIRouter
@@ -143,6 +144,7 @@ class RemovalBusy(Exception):
 
 def _remove_repos_through_ledger[T](
     repos: list[dict], *, profile_name: str, pg_delete: Callable[[], T],
+    guard: AbstractContextManager = nullcontext(),
 ) -> tuple[T, dict]:
     """Remove *repos* (rows of ``repo_store().get_repo_by_id`` shape) ledger-first.
 
@@ -156,7 +158,9 @@ def _remove_repos_through_ledger[T](
        profile is in progress -> busy), each repo's git lock (ADR-0035) and the
        ledger lock ``retire:<v>`` of every version the repos have rows at,
        each waited for up to ``WEBUI_LIFECYCLE_LOCK_WAIT_SECONDS``. A lock not
-       obtained raises :class:`RemovalBusy` before anything is written.
+       obtained raises :class:`RemovalBusy` before anything is written. Then
+       *guard* is entered, the caller's last chance to refuse: it raises when
+       *pg_delete* could not succeed, and keeps that true until the end.
     2. ``mark_repo_removed`` flags every non-retired row ``retire_pending``.
     3. ``reconcile_removed_repos`` per version: a module another repo still
        ships keeps its node, with that repo as the only owner; a module nobody
@@ -210,6 +214,7 @@ def _remove_repos_through_ledger[T](
                     f"Cannot delete: a module lifecycle reconcile is running ({exc}); "
                     "retry when the index run finished"
                 ) from exc
+            locks.enter_context(guard)
 
             flagged: dict[str, set[str]] = {v: set() for v in versions}
             for repo in repos:

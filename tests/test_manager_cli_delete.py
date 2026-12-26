@@ -136,6 +136,21 @@ class TestDeleteProfile:
         conn.close()
         assert row is None
 
+    def test_delete_profile_with_children_is_refused_naming_them(self, migrated_pg, tmp_path):
+        """A parent profile stays, and the operator reads which profiles inherit from it."""
+        from src.db.pg import repo_store
+
+        env = _setup_db_conf(tmp_path)
+        parent = repo_store().add_profile("parent_99", "99.0", shared=True)
+        repo_store().add_profile("heir_99", "99.0", parent_id=parent, shared=True)
+
+        res = _run(["delete-profile", "parent_99", "--yes"], env_extra=env)
+
+        assert res.returncode == 1, res.stderr
+        assert "heir_99" in res.stderr
+        assert "Traceback" not in res.stderr
+        assert repo_store().get_profile_by_id(parent) is not None
+
     def test_delete_profile_cascades_repos(self, migrated_pg, tmp_path):
         """delete-profile cascades to delete child repos."""
         env = _setup_db_conf(tmp_path)

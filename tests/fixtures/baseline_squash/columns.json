@@ -261,14 +261,14 @@
   {
     "table_name": "api_keys",
     "column_name": "created_at",
-    "data_type": "timestamp without time zone",
+    "data_type": "timestamp with time zone",
     "is_nullable": "YES",
     "column_default": "now()"
   },
   {
     "table_name": "api_keys",
     "column_name": "last_used_at",
-    "data_type": "timestamp without time zone",
+    "data_type": "timestamp with time zone",
     "is_nullable": "YES",
     "column_default": null
   },
@@ -744,7 +744,7 @@
   {
     "table_name": "embeddings",
     "column_name": "indexed_at",
-    "data_type": "timestamp without time zone",
+    "data_type": "timestamp with time zone",
     "is_nullable": "YES",
     "column_default": "now()"
   },
@@ -1549,7 +1549,7 @@
   {
     "table_name": "profiles",
     "column_name": "created_at",
-    "data_type": "timestamp without time zone",
+    "data_type": "timestamp with time zone",
     "is_nullable": "YES",
     "column_default": "now()"
   },
@@ -1612,7 +1612,7 @@
   {
     "table_name": "repos",
     "column_name": "last_indexed_at",
-    "data_type": "timestamp without time zone",
+    "data_type": "timestamp with time zone",
     "is_nullable": "YES",
     "column_default": null
   },
@@ -1633,7 +1633,7 @@
   {
     "table_name": "repos",
     "column_name": "created_at",
-    "data_type": "timestamp without time zone",
+    "data_type": "timestamp with time zone",
     "is_nullable": "YES",
     "column_default": "now()"
   },
@@ -1724,7 +1724,7 @@
   {
     "table_name": "ssh_key_pairs",
     "column_name": "created_at",
-    "data_type": "timestamp without time zone",
+    "data_type": "timestamp with time zone",
     "is_nullable": "YES",
     "column_default": "now()"
   },
@@ -2074,7 +2074,7 @@
   {
     "table_name": "usage_log",
     "column_name": "called_at",
-    "data_type": "timestamp without time zone",
+    "data_type": "timestamp with time zone",
     "is_nullable": "YES",
     "column_default": "now()"
   },
@@ -2151,7 +2151,7 @@
   {
     "table_name": "webui_users",
     "column_name": "created_at",
-    "data_type": "timestamp without time zone",
+    "data_type": "timestamp with time zone",
     "is_nullable": "YES",
     "column_default": "now()"
   },

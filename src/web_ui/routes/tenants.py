@@ -22,6 +22,7 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 
 from src.db.audit import audit_action
@@ -159,7 +160,8 @@ async def delete_tenant(
     """
     try:
         from src.db.pg import auth_store
-        found = auth_store().delete_tenant(tenant_id)
+        # Off the event loop: it waits for the tenant row.
+        found = await run_in_threadpool(auth_store().delete_tenant, tenant_id)
     except ValueError as e:
         # Still has resources assigned
         return JSONResponse(_json_safe({"error": str(e)}), status_code=409)
@@ -304,7 +306,10 @@ async def assign_profile_tenant(
     )
     try:
         from src.db.pg import repo_store
-        result = repo_store().set_profile_tenant(
+        # Off the event loop: it waits for the rows of the profile and its
+        # relatives, which a deletion of one of them holds for its whole length.
+        result = await run_in_threadpool(
+            repo_store().set_profile_tenant,
             profile_id, body.tenant_id, confirm_shared=body.confirm_shared,
         )
         # Changing tenant_id changes profile->tenant mapping -> drop RLS cache
@@ -357,7 +362,8 @@ async def assign_repo_tenant(
     from src.db.exceptions import ProfileVisibilityError
     try:
         from src.db.pg import repo_store
-        found = repo_store().set_repo_tenant(repo_id, body.tenant_id)
+        # Off the event loop: it waits for the profile row, as above.
+        found = await run_in_threadpool(repo_store().set_repo_tenant, repo_id, body.tenant_id)
         if not found:
             raise HTTPException(status_code=404, detail=f"Repo {repo_id} not found")
     except HTTPException:

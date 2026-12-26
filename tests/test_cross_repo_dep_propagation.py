@@ -451,11 +451,13 @@ class TestDepPropagationEndToEnd:
         return w
 
     def _make_repo_dict(self, repo_id: int, local_path: str) -> dict:
+        from src.db.pg import repo_store
+
         return {
             "id": repo_id,
             "local_path": local_path,
             "odoo_version": TEST_VERSION,
-            "url": "file://test",
+            "url": repo_store().get_repo_by_id(repo_id)["url"],
         }
 
     def _make_module_info(self, name: str, path: str, repo_name: str) -> MagicMock:

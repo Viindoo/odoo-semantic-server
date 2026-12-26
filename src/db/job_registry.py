@@ -9,7 +9,9 @@ from psycopg2 import sql as pgsql
 
 from src.db.pg import PgPool
 
-_VALID_STATUSES = {"queued", "running", "done", "error"}
+# 'attention': the index run finished and its data is written, but its module
+# lifecycle needs an operator (the CLI's exit 3, ADR-0056); error_msg says what.
+_VALID_STATUSES = {"queued", "running", "done", "attention", "error"}
 
 _ALLOWED_JOB_COLUMNS = (
     "status", "pid", "started_at", "finished_at", "error_msg",

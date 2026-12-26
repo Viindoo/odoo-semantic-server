@@ -961,6 +961,51 @@ class TestSshKeyNotUserChosen:
         assert row[1] == "18.0", "the non-key field (branch) must still be updated"
 
     @pytest.mark.asyncio
+    async def test_non_admin_url_edit_does_not_keep_a_key_an_admin_chose(self, migrated_pg):
+        """A key an admin attached to a repository reads what that key can read.
+        A non-admin who points the repository at another SSH URL gets the shared
+        key for it, not the admin's.
+        """
+        _, user_t1_id, _, _ = _seed_users(migrated_pg)
+        t1_id = _seed_tenant(migrated_pg, "w2_urledit_t1")
+        pid = _seed_profile(migrated_pg, "w2_urledit_profile", tenant_id=t1_id)
+        repo_id = _seed_repo(migrated_pg, pid, tenant_id=t1_id)
+        _seed_membership(migrated_pg, user_t1_id, t1_id)
+
+        shared_id = _seed_access_key(migrated_pg, "urledit-shared-key")
+        chosen_id = _seed_access_key(migrated_pg, "urledit-admin-chosen-key")
+        with migrated_pg.cursor() as cur:
+            cur.execute(
+                "UPDATE repos SET url=%s, ssh_key_id=%s WHERE id=%s",
+                ("git@github.com:example/w2-urledit.git", chosen_id, repo_id),
+            )
+        migrated_pg.commit()
+
+        app = create_app()
+        cookies = await _login(app, "w2_user_t1", "UserPass123!")
+        async with _async_client(app, cookies=cookies) as client:
+            kept = await client.patch(f"/api/repos/repos/{repo_id}", json={"branch": "18.0"})
+            assert kept.status_code == 200, kept.text
+            with migrated_pg.cursor() as cur:
+                cur.execute("SELECT ssh_key_id FROM repos WHERE id=%s", (repo_id,))
+                assert cur.fetchone()[0] == chosen_id, "an edit of the branch keeps the key"
+            migrated_pg.commit()
+
+            resp = await client.patch(
+                f"/api/repos/repos/{repo_id}",
+                json={"url": "git@github.com:example/another-private-repo.git"},
+            )
+        assert resp.status_code == 200, f"Expected 200, got {resp.status_code}: {resp.text}"
+        with migrated_pg.cursor() as cur:
+            cur.execute("SELECT url, ssh_key_id FROM repos WHERE id=%s", (repo_id,))
+            url, key = cur.fetchone()
+        assert url == "git@github.com:example/another-private-repo.git"
+        assert key == shared_id, (
+            f"the new URL must be cloned with the shared key id={shared_id}, not the "
+            f"key the admin chose for the previous URL (id={chosen_id}); got {key}"
+        )
+
+    @pytest.mark.asyncio
     async def test_admin_patch_can_set_specific_ssh_key(self, migrated_pg):
         """Admin retains the key-management surface: an admin PATCH may target a
         specific stored key (the non-admin restriction must not over-block admins).

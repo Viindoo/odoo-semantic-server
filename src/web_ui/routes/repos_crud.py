@@ -245,6 +245,12 @@ async def add_repo(
     409: (url, branch) is already registered in the profile, or another of its
     repos uses the clone directory.
     """
+    # Off the event loop: it waits for the profile row, which a deletion of the
+    # profile holds until its modules are reconciled.
+    return await run_in_threadpool(_add_repo, body, request)
+
+
+def _add_repo(body: AddRepoBody, request: Request) -> JSONResponse:
     # Bug (i) fix: early 404 guard for both SSH and HTTPS paths (W1, ADR-0038).
     try:
         from src.db.pg import repo_store
@@ -310,8 +316,7 @@ async def add_repos(
 
     No clone is started: every added row is ``clone_status`` 'manual' and the
     profile's next index run clones it, one checkout per run worker. (A cloner
-    per row would hold the git locks the index run needs, and that run skips a
-    locked repo.)
+    per row would hold the git locks the index run then waits for.)
 
     Response 200: ``{"ok", "profile_id", "added", "skipped", "results"}``;
     ``results`` holds one ``{"url", "branch", "status", "repo_id",
@@ -323,7 +328,8 @@ async def add_repos(
     Refused as a whole, nothing added: 404 unknown profile, 403 outside the
     write scope, 400 unknown ssh_key_id, 422 body shape or row count.
     """
-    # Off the event loop: up to _MAX_BATCH_REPOS synchronous transactions.
+    # Off the event loop: up to _MAX_BATCH_REPOS synchronous transactions, each
+    # waiting for the profile row.
     return await run_in_threadpool(_add_repos, profile_id, body, request)
 
 
@@ -427,8 +433,10 @@ async def update_repo(
     W2: open to authenticated non-admin users within their tenant scope.
     Non-admin may only patch repos belonging to their tenant (shared/null is admin-only).
 
-    head_sha is intentionally preserved so the incremental indexer can still
-    use the stored sha — avoiding a costly full reindex after a metadata edit.
+    The next index run (or clone-all, for a URL) brings the checkout to the edited
+    URL and branch: another URL is cloned anew, another branch is fetched into
+    the clone. Either clears head_sha, so that run indexes the repository in
+    full; an edit of the SSH key alone keeps it.
 
     local_path is server-managed and cannot be changed via this endpoint (WI-G).
 
@@ -436,6 +444,11 @@ async def update_repo(
     refuses, or an empty branch. 409: (url, branch) is already registered in the
     profile, or the new URL would be cloned into another repo's directory.
     """
+    # Off the event loop: another URL waits for the profile row, like add_repo.
+    return await run_in_threadpool(_update_repo, repo_id, body, request)
+
+
+def _update_repo(repo_id: int, body: UpdateRepoBody, request: Request) -> JSONResponse:
     from src.git_utils import is_ssh_url, repo_url_problem
 
     try:
@@ -468,7 +481,10 @@ async def update_repo(
 
         url = body.url.strip() if body.url is not None else None
         branch = body.branch.strip() if body.branch is not None else None
-        problem = repo_url_problem(url) if url is not None else None
+        # The URL already stored was judged when it was registered, and is again
+        # before OSM clones or fetches it.
+        edited = url is not None and url != existing["url"]
+        problem = repo_url_problem(url) if edited else None
         if branch == "":
             problem = "Branch is required."
         if problem:
@@ -488,9 +504,11 @@ async def update_repo(
         else:
             patch_ssh_key_id = None  # preserve existing key; non-admin cannot change it
             patch_clear_ssh_key = False
-            if is_ssh_url(effective_url) and not existing.get("ssh_key_id"):
-                # URL is (now) SSH but the repo has no key yet — resolve the shared
-                # admin-managed access key server-side, exactly like add_repo.
+            if is_ssh_url(effective_url) and (edited or not existing.get("ssh_key_id")):
+                # The repo has no key yet, or its URL changes: the key is the
+                # shared admin-managed access key, resolved server-side exactly
+                # like add_repo. A key an admin chose for the previous URL is
+                # never carried to a URL a non-admin names.
                 from src.db.pg import auth_store
 
                 shared_keys = auth_store().list_ssh_keys()  # access_key rows, ordered by id
@@ -502,7 +520,8 @@ async def update_repo(
                         }),
                         status_code=400,
                     )
-                patch_ssh_key_id = shared_keys[0]["id"]
+                if existing.get("ssh_key_id") != shared_keys[0]["id"]:
+                    patch_ssh_key_id = shared_keys[0]["id"]
 
         effective_ssh_key_id = existing.get("ssh_key_id")
         if patch_clear_ssh_key:
@@ -632,6 +651,9 @@ async def delete_repo(
             headers={"Retry-After": _RETRY_AFTER_SECONDS},
         )
     except Exception as e:
+        if isinstance(e, ValueError) and repo_store().get_repo_by_id(repo_id) is None:
+            # Deleted by somebody else, or with its profile, while this waited.
+            return JSONResponse(_json_safe({"error": "Repo not found."}), status_code=404)
         _logger.warning("Delete repo %s failed: %s", repo_id, e)
         return JSONResponse(_json_safe({"error": f"Delete failed: {e}"}), status_code=500)
 

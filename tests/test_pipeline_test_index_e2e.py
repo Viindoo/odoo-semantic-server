@@ -249,7 +249,7 @@ def _run_real_pipeline(tmp_path, e2e_writer, monkeypatch, *, profile="odoo_99"):
         def get_repo_head_sha(self, _id):
             return None
 
-        def update_repo_head_sha(self, _id, _sha):
+        def update_repo_head_sha(self, _id, _sha, *, url, branch):
             return None
 
         def get_repo_ids_by_local_path_basenames(self, *_a, **_k):

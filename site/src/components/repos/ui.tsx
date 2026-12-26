@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Building blocks of the Profiles & Repositories page: styles, badge, time,
-// modal dialog, action menu.
+// Building blocks of the Profiles & Repositories page: styles, badge, modal
+// dialog, action menu.
 import {
   Fragment, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode,
 } from 'react';
-import { formatTimestamp } from '../../lib/jobs';
 
 const FOCUS = 'focus:outline-none focus-visible:ring-2 focus-visible:ring-viindoo-primary-deep';
 const DISABLED = 'disabled:opacity-50 disabled:cursor-not-allowed';
@@ -35,18 +34,6 @@ export function Badge({ tone, title, testid, children }: {
       className={`inline-block px-2 py-0.5 rounded-full text-xs font-medium ${TONE[tone]}`}
     >{children}</span>
   );
-}
-
-/**
- * A timestamp in the viewer's time zone. The server does not know that zone,
- * so the text appears once the page runs in the browser.
- */
-export function Time({ iso, short = false }: { iso: string | null | undefined; short?: boolean }) {
-  const [mounted, setMounted] = useState(false);
-  useEffect(() => setMounted(true), []);
-  const text = mounted ? formatTimestamp(iso) : '';
-  const thisYear = short && text.startsWith(`${new Date().getFullYear()}-`);
-  return <span className="whitespace-nowrap" title={text}>{thisYear ? text.slice(5) : text}</span>;
 }
 
 /** A URL, a path or a text holding one: wraps after "/" and ":", never inside a name. */

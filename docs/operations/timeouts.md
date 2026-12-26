@@ -18,7 +18,7 @@ All defaults are defined in `src/constants.py` and read via `os.getenv()`.
 
 | Env var | Default | Was | File:line | Reasoning |
 |---------|---------|-----|-----------|-----------|
-| `TIMEOUT_GIT_CLONE` | 3600s | 600s | `src/constants.py` | odoo/odoo v17+ has 1M+ commits; SSH clone on slow link takes 30+ min. 600s reliably kills it. |
+| `TIMEOUT_GIT_CLONE` | 3600s | 600s | `src/constants.py` | odoo/odoo v17+ has 1M+ commits; SSH clone on slow link takes 30+ min. 600s reliably kills it. The setting `indexer.git_clone_timeout_seconds` overrides it. An index run also waits this long for another git operation on the same repository before it reports the repository as not indexed (exit 3). |
 | `TIMEOUT_GIT_DIFF` | 30s | 10s | `src/constants.py` | git diff on a 600-module repo with slow NFS/network disk can exceed 10s. |
 | `TIMEOUT_GIT_SCAN` | 30s | 10s | `src/constants.py` | git rev-parse HEAD during scan; raised symmetrically with `TIMEOUT_GIT_DIFF`. |
 

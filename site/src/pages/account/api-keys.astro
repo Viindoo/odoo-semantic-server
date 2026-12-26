@@ -3,6 +3,7 @@
 // My API Keys — self-service page for non-admin users.
 // Backend (WI1) scopes GET /api/api-keys to own keys for non-admin sessions.
 import AccountLayout from '../../layouts/AccountLayout.astro';
+import LocalTime from '../../components/LocalTime.astro';
 import { FASTAPI_BASE } from '../../lib/fastapi';
 
 const cookieHeader = Astro.request.headers.get('cookie') ?? '';
@@ -124,8 +125,8 @@ const inactiveKeys = keysData.keys.filter((k) => !k.active);
             {activeKeys.map((key) => (
               <tr data-testid="api-key-row" data-testid-id={`api-key-row-${key.id}`} class="hover:bg-gray-50">
                 <td class="px-4 py-3 font-medium text-gray-800">{key.name}</td>
-                <td class="px-4 py-3 text-gray-500 text-xs">{key.created_at?.slice(0, 16).replace('T', ' ') ?? '—'}</td>
-                <td class="px-4 py-3 text-gray-500 text-xs">{key.last_used_at?.slice(0, 16).replace('T', ' ') ?? 'Never'}</td>
+                <td class="px-4 py-3 text-gray-500 text-xs"><LocalTime iso={key.created_at} /></td>
+                <td class="px-4 py-3 text-gray-500 text-xs"><LocalTime iso={key.last_used_at} empty="Never" /></td>
                 <td class="px-4 py-3 text-right">
                   <button
                     data-testid={`deactivate-key-button-${key.id}`}
@@ -162,7 +163,7 @@ const inactiveKeys = keysData.keys.filter((k) => !k.active);
             {inactiveKeys.map((key) => (
               <tr data-testid="api-key-row-inactive" class="hover:bg-gray-50 opacity-70">
                 <td class="px-4 py-3 text-gray-500 line-through">{key.name}</td>
-                <td class="px-4 py-3 text-gray-400 text-xs">{key.created_at?.slice(0, 16).replace('T', ' ') ?? '—'}</td>
+                <td class="px-4 py-3 text-gray-400 text-xs"><LocalTime iso={key.created_at} /></td>
                 <td class="px-4 py-3 text-right">
                   <button
                     data-testid={`reactivate-key-button-${key.id}`}

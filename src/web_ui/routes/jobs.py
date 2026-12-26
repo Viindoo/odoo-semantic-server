@@ -81,6 +81,12 @@ _JOB_ERROR_DEFAULT = (
 )
 
 
+_JOB_ATTENTION_FOR_OWNER = (
+    "The index run finished, but it left something an administrator has to look "
+    "at. Contact support if it persists."
+)
+
+
 def sanitize_job_error(error_msg):
     """Map a raw indexer error to a fixed owner-facing category (no internal leak).
 
@@ -110,7 +116,8 @@ async def list_jobs(
 ):
     """Job history for admins: the newest *limit* jobs (1..500, default 50),
     every kind (profile index runs, ``all``, ``core:<version>``, ``patterns``),
-    with the raw ``error_msg``. Dead jobs are swept first (same rule as the
+    with the raw ``error_msg`` (for ``attention``, a run that finished but
+    needs an operator: what needs it). Dead jobs are swept first (same rule as the
     start-up sweep), so a job whose process is gone shows as ``error`` with
     the reason, never as queued or running. Log content is per job, on
     ``GET /api/jobs/{id}/status``."""
@@ -147,7 +154,8 @@ async def job_status(request: Request, job_id: int):
     - Apply resolve_tenant_scope_web + is_in_scope: out-of-scope → 404 (no oracle).
     - Jobs with profile_name="all" (bulk admin jobs) or profiles missing from DB
       are admin-only; non-admin always gets 404 for those.
-    - Non-admin callers never receive error_msg (may contain raw exceptions/paths).
+    - Non-admin callers never receive the raw error_msg (it may contain raw
+      exceptions, paths, or repos of other tenants): a job owner gets a fixed text.
     - ``log`` (admin only, null for anyone else): ``{"path", "tail",
       "truncated"}`` - the job log's path on the server and its last
       ``JOB_LOG_TAIL_BYTES`` (whole lines; ``tail`` null when there is no log
@@ -213,6 +221,13 @@ async def job_status(request: Request, job_id: int):
 
         log = read_job_log_tail(job["id"])
 
+    if is_admin:
+        error_msg = job["error_msg"]
+    elif job["status"] == "attention":
+        error_msg = _JOB_ATTENTION_FOR_OWNER
+    else:
+        error_msg = sanitize_job_error(job["error_msg"])
+
     # Three-way error disclosure (#237 + follow-up):
     #   - admin           → full raw error_msg (operators need the detail)
     #   - non-admin owner → a sanitized category summary (in-scope by the time we
@@ -226,7 +241,7 @@ async def job_status(request: Request, job_id: int):
         "pid": job["pid"] if is_admin else None,
         "started_at": job["started_at"],
         "finished_at": job["finished_at"],
-        "error_msg": job["error_msg"] if is_admin else sanitize_job_error(job["error_msg"]),
+        "error_msg": error_msg,
         "created_at": job["created_at"],
         "is_alive": is_alive,
         "log": log,

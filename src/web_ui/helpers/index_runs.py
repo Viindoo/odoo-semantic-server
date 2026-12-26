@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Which index run, if any, is indexing a profile right now, and whether it
 covers a given repository; whether a git operation on a repository would make a
-new run skip it (:func:`repo_in_git_operation`); and each repository's checkout
+new run wait for it (:func:`repo_in_git_operation`); and each repository's checkout
 as the pages show it (:func:`checkout_states`).
 
 An index run of profile P holds P's advisory lock (``pipeline._indexer_lock``),
@@ -136,7 +136,7 @@ def repos_in_git_operation(repos: list[dict]) -> set[int]:
     """The ids of *repos* whose git lock is held right now.
 
     A clone, fetch or removal holds the per-repo advisory lock
-    (``clone_ops.repo_lock_id``), and an index run skips a repo it finds
+    (``clone_ops.repo_lock_id``), and an index run waits for a repo it finds
     locked. ``repos.clone_status`` is not read: a cloner that died leaves
     'pending' behind and holds nothing.
     """
@@ -160,7 +160,7 @@ def repo_in_git_operation(repos: list[dict]) -> dict | None:
 def checkout_states(repos: list[dict], busy: set[int] | None = None) -> dict[int, str]:
     """``present`` / ``missing`` / ``unavailable`` / ``cloning`` per repo id:
     ``clone_ops.checkout_state``, and ``cloning`` while a git operation holds
-    the repo's lock. The rows need ``id``, ``local_path``, ``clone_status``.
+    the repo's lock. The rows are ``repos`` rows.
 
     *busy* is :func:`repos_in_git_operation`'s answer when the caller already
     has it (:func:`current_profile_runs`)."""
@@ -170,23 +170,19 @@ def checkout_states(repos: list[dict], busy: set[int] | None = None) -> dict[int
         busy = repos_in_git_operation(repos)
     return {
         r["id"]: clone_ops.CHECKOUT_CLONING if r["id"] in busy
-        else clone_ops.checkout_state(r.get("local_path"), r.get("clone_status"))
+        else clone_ops.checkout_state(r)
         for r in repos
     }
 
 
 def repo_created_at(conn, repo_ids) -> dict[int, datetime]:
-    """``repos.created_at`` as an aware instant, per repo id.
-
-    The column is ``timestamp`` written by ``DEFAULT NOW()``; the cast reads it
-    in this session's TimeZone, which is the server default like the inserting
-    session's."""
+    """``repos.created_at`` as an aware instant, per repo id."""
     ids = sorted({int(i) for i in repo_ids})
     if not ids:
         return {}
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT id, created_at::timestamptz FROM repos WHERE id = ANY(%s)", (ids,),
+            "SELECT id, created_at FROM repos WHERE id = ANY(%s)", (ids,),
         )
         return {int(rid): created for rid, created in cur.fetchall() if created is not None}
 

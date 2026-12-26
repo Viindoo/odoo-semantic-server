@@ -56,7 +56,9 @@ def test_is_ssh_url_false(url):
         "git@[2001:db8::1]:org/addons.git",
     ],
 )
-def test_the_web_api_registers_remote_git_urls(url):
+def test_the_web_api_registers_remote_git_urls(url, allow_git_hosts):
+    allow_git_hosts("github.com", "example.com", "git.example.com", "Host.Example.com.",
+                    "2001:db8::1")
     assert repo_url_problem(url) is None
 
 
@@ -96,7 +98,8 @@ def test_the_web_api_registers_remote_git_urls(url):
         "git@host:?x",
     ],
 )
-def test_the_web_api_refuses_every_other_url_in_one_line(url):
+def test_the_web_api_refuses_every_other_url_in_one_line(url, allow_git_hosts):
+    allow_git_hosts("github.com", "host", "localhost", "ext")  # so the form decides
     problem = repo_url_problem(url)
     assert problem and "\n" not in problem
 

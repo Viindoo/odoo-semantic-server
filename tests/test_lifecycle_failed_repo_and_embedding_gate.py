@@ -395,13 +395,15 @@ def test_index_repo_profile_exits_1_on_a_failed_repo_and_prints_its_healthy_repo
 
 
 def test_a_failed_first_clone_is_healed_by_the_next_run(
-    pg, neo4j_driver, tmp_path, monkeypatch, _ephemeral_pg_db,
+    pg, neo4j_driver, tmp_path, monkeypatch, _ephemeral_pg_db, allow_git_hosts,
 ):
     """#383 item 2 end to end: the repo is registered before its branch exists
     upstream (the clone fails, the run reports it); once the branch is pushed
     the next plain run clones it under its registered clone directory, indexes
     it and syncs it - nobody re-clones by hand."""
     monkeypatch.setenv("PG_DSN", _ephemeral_pg_db)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))  # the clones folder
+    allow_git_hosts("localhost")
     upstream = GitRepo(tmp_path / "upstream", "themes", branch="main")
     write_module(upstream, "theme_x")
     upstream.commit("add theme_x")

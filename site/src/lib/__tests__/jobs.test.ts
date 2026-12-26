@@ -16,8 +16,9 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  JOB_STATUSES,
   isJobLive,
-  jobDuration,
+  jobDuration, jobStatusView,
   jobWhat,
   lastLogLine,
   repoIndexState,
@@ -87,6 +88,20 @@ describe('job helpers', () => {
     expect(isJobLive('running')).toBe(true);
     expect(isJobLive('done')).toBe(false);
     expect(isJobLive('error')).toBe(false);
+    expect(isJobLive('attention')).toBe(false);
+  });
+
+  it('calls a run that finished but needs an operator by what it needs', () => {
+    expect(jobStatusView('attention').text).toBe('needs attention');
+    expect(jobStatusView('done').text).toBe('done');
+  });
+
+  it('shows no two statuses alike, and an unknown one as it is', () => {
+    const views = [...JOB_STATUSES, 'paused'].map(jobStatusView);
+    for (const part of ['text', 'index', 'look'] as const) {
+      expect(new Set(views.map((v) => v[part])).size).toBe(views.length);
+    }
+    expect(jobStatusView('paused').index).toBe('paused');
   });
 
   it('formats durations and ignores missing starts', () => {

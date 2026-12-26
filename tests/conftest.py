@@ -498,6 +498,24 @@ def _reset_mcp_middleware_state():
     yield
 
 
+@pytest.fixture
+def allow_git_hosts(monkeypatch):
+    """``allow_git_hosts("localhost", ...)``: the setting
+    ``indexer.git_allowed_hosts`` has this value for the rest of the test, as
+    after an admin's edit. ``localhost`` is the host of ``file://`` URLs and
+    paths. For tests without a settings table; one that has it can store the row.
+    """
+    from src import settings
+    from src.git_utils import ALLOWED_HOSTS_SETTING
+
+    def allow(*hosts: str) -> None:
+        monkeypatch.setitem(
+            settings._cache, (ALLOWED_HOSTS_SETTING, None), (list(hosts), float("inf")),
+        )
+
+    return allow
+
+
 @pytest.fixture(scope="session")
 def neo4j_driver():
     """

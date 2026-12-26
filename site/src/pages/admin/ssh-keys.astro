@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SSH Keys management page — SSR fetch from FastAPI W1
 import AdminLayout from '../../layouts/AdminLayout.astro';
+import LocalTime from '../../components/LocalTime.astro';
 import { FASTAPI_BASE } from '../../lib/fastapi';
 
 const cookieHeader = Astro.request.headers.get('cookie') ?? '';
@@ -136,7 +137,7 @@ try {
               <div class="min-w-0 flex-1">
                 <p class="font-medium text-gray-800">{key.name}</p>
                 {key.created_at && (
-                  <p class="text-xs text-gray-400 mt-0.5">Created {key.created_at?.slice(0, 16).replace('T', ' ')}</p>
+                  <p class="text-xs text-gray-400 mt-0.5">Created <LocalTime iso={key.created_at} /></p>
                 )}
                 <code class="block text-xs font-mono text-gray-500 mt-2 truncate max-w-lg" title={key.public_key}>
                   {key.public_key?.slice(0, 72)}…

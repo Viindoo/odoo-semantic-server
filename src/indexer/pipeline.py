@@ -25,6 +25,7 @@ from src import clone_ops as _clone_ops
 from src import config
 from src.constants import EMBEDDER_MAX_BATCH
 from src.db.pg import repo_store
+from src.git_utils import redact_url_secrets
 
 # --- Collaborators kept on THIS module namespace for the moved _index_repo ---
 # After the B6 split _index_repo lives in pipeline_repo.py but resolves these
@@ -376,19 +377,15 @@ def _report_unavailable_repo(lc: dict, repo: dict, exc) -> None:
     ``repos.lifecycle_attention`` and in the run summary (``unavailable_repos``,
     which makes the CLI exit 3 so ``OnFailure=`` mails the admins: OSM cannot
     reflect a repo it cannot read). The other repos are indexed as usual; the
-    next run retries the clone. A busy lock (a clone is running right now) is
-    only logged."""
+    next run tries again."""
     repo_id = repo.get("id")
-    if exc.busy:
-        _logger.info(
-            "Repo id=%s (%s) not indexed this run: %s", repo_id, repo.get("url"), exc.cause,
-        )
-        return
     _logger.warning(
         "Repo id=%s (%s) unavailable: %s; the next run retries", repo_id,
         repo.get("url"), exc.cause,
     )
-    lc["unavailable_repos"].append(f"repo id={repo_id} ({repo.get('url')}): {exc.cause}")
+    lc["unavailable_repos"].append(
+        f"repo id={repo_id} ({redact_url_secrets(repo.get('url') or '')}): {exc.cause}"
+    )
     try:
         repo_store().update_repo_status(repo_id, "error", error_msg=str(exc)[:500])
     except Exception:  # noqa: BLE001 - reporting never fails the run
@@ -410,13 +407,36 @@ def _report_unavailable_repo(lc: dict, repo: dict, exc) -> None:
             )
 
 
+def _record_indexed(repo: dict, counters: dict, elapsed: float) -> None:
+    """Mark *repo* indexed, unless its URL or branch was edited during the run:
+    the index then holds what the row named before, and the next run makes it."""
+    done = (
+        f"{elapsed:.1f}s: {counters['modules']} modules, {counters['views']} views, "
+        f"{counters['qweb']} qweb, {counters.get('embeddings', 0)} embeddings, "
+        f"{counters.get('js_patches', 0)} js_patches, {counters.get('owl_comps', 0)} owl_comps"
+    )
+    if repo_store().update_repo_status(
+        repo["id"], "indexed", url=repo.get("url"), branch=repo.get("branch"),
+    ):
+        _logger.info("Indexed repo id=%d in %s", repo["id"], done)
+    else:
+        _logger.warning(
+            "Repo id=%d (%s, branch %s) was edited during the run and is not marked "
+            "indexed; the next run indexes it. This one took %s",
+            repo["id"], repo.get("url"), repo.get("branch"), done,
+        )
+
+
 def _absorb_repo_lifecycle(lc: dict, repo: dict, counters: dict) -> None:
     """Fold one repo's ``_index_repo`` lifecycle counters into the run summary."""
     fetch = counters.get("fetch") or {}
     if fetch.get("attempted"):
         lc["fetch_attempted"] += 1
     if fetch.get("failed"):
-        item = f"repo id={repo['id']} ({repo.get('url')}): {fetch['failed']}"
+        item = (
+            f"repo id={repo['id']} ({redact_url_secrets(repo.get('url') or '')}): "
+            f"{fetch['failed']}"
+        )
         lc["fetch_failed"].append(item)
         if fetch.get("persistent"):
             lc["stale_repos"].append(item)
@@ -901,18 +921,7 @@ def index_profile(
                         total_embeddings += counters.get("embeddings", 0)
                         total_js_patches += counters.get("js_patches", 0)
                         total_owl_comps += counters.get("owl_comps", 0)
-                        repo_store().update_repo_status(repo_id, "indexed")
-                        _logger.info(
-                            "Indexed repo id=%d in %.1fs: %d modules, %d views, %d qweb, "
-                            "%d embeddings, %d js_patches, %d owl_comps",
-                            repo_id, _elapsed,
-                            counters["modules"],
-                            counters["views"],
-                            counters["qweb"],
-                            counters.get("embeddings", 0),
-                            counters.get("js_patches", 0),
-                            counters.get("owl_comps", 0),
-                        )
+                        _record_indexed(repo, counters, _elapsed)
                     except RepoCheckoutUnavailable as e:
                         _report_unavailable_repo(lifecycle, repo, e)
                     except Exception as e:
@@ -956,18 +965,7 @@ def index_profile(
                             embed_reuse=embed_reuse,
                         )
                         _elapsed = time.monotonic() - _t0
-                        repo_store().update_repo_status(repo_id, "indexed")
-                        _logger.info(
-                            "Indexed repo id=%d in %.1fs: %d modules, %d views, %d qweb, "
-                            "%d embeddings, %d js_patches, %d owl_comps",
-                            repo_id, _elapsed,
-                            counters["modules"],
-                            counters["views"],
-                            counters["qweb"],
-                            counters.get("embeddings", 0),
-                            counters.get("js_patches", 0),
-                            counters.get("owl_comps", 0),
-                        )
+                        _record_indexed(repo, counters, _elapsed)
                         return counters
                     except RepoCheckoutUnavailable:
                         raise  # reported by the collecting loop, no traceback

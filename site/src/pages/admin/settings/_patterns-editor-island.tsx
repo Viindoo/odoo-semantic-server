@@ -3,6 +3,7 @@
 import { useState } from 'react';
 import { submitJson } from '../../../lib/apiClient';
 import { flash } from '../../../lib/flash';
+import Time from '../../../components/Time';
 
 type Language = 'python' | 'xml' | 'js';
 type Category = 'test' | 'production';
@@ -151,7 +152,7 @@ function PatternDetailModal({ pattern, onClose, onSaved }: DetailModalProps) {
                 </div>
                 <div>
                   <span className="font-medium text-gray-600">Updated:</span>
-                  <span className="ml-2">{pattern.updated_at?.slice(0, 10) ?? '-'}</span>
+                  <span className="ml-2"><Time iso={pattern.updated_at} precision="day" /></span>
                 </div>
                 <div>
                   <span className="font-medium text-gray-600">Category:</span>

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # tests/test_web_ui_repos.py
 """Tests for /api/repos Web UI routes — requires PostgreSQL (M8 W1 pure JSON API)."""
+import contextlib
 import unittest.mock as mock
 
 import httpx
@@ -905,7 +906,7 @@ class TestProfileHierarchyWebUI:
 
     @pytest.mark.asyncio
     async def test_delete_parent_with_children_blocked(self, migrated_pg):
-        """DELETE on parent profile with children is blocked (ON DELETE RESTRICT)."""
+        """DELETE on a parent profile is refused with 409 naming its children."""
         from src.db.pg import repo_store
 
         # Use "99.0" version to avoid conflicts with profiles seeded by migration 0004.
@@ -925,9 +926,9 @@ class TestProfileHierarchyWebUI:
                     f"/api/repos/profiles/{parent_id}"
                 )
 
-        # ON DELETE RESTRICT raises FK error → JSON 500 with error
-        assert resp.status_code == 500
-        assert "error" in resp.json()
+        assert resp.status_code == 409
+        assert resp.json()["children"] == ["test_mid_99"]
+        assert "test_mid_99" in resp.json()["error"]
 
 
 class TestUpdateProfileEndpoint:
@@ -1058,10 +1059,12 @@ class TestCloneAllEndpoint:
     """Tests for POST /api/repos/profiles/{id}/clone-all (JSON API)."""
 
     @pytest.mark.asyncio
-    async def test_clone_all_endpoint_short_circuits_file_urls(
+    async def test_clone_all_takes_no_directory_of_the_server_for_a_checkout(
         self, migrated_pg, tmp_path
     ):
-        """file:// repos pointing to existing dirs are short-circuited; no subprocess."""
+        """A file:// URL names a place on the server: only the cloner, which asks
+        which hosts are allowed, decides about it like about any other URL."""
+        from src import clone_ops
         from src.db.pg import repo_store
 
         pid = repo_store().add_profile("clone_test_profile", "17.0", shared=True)
@@ -1080,17 +1083,19 @@ class TestCloneAllEndpoint:
                 )
 
         assert resp.status_code == 200
-        body = resp.json()
-        assert body["ok"] is True
-        assert body["short_circuited"] == 1
-        assert body["spawned"] == 0
-        # Subprocess must NOT have been spawned for file:// short-circuit
-        mock_popen.assert_not_called()
-
-        # Row must now be clone_status='cloned' and local_path set
+        assert resp.json()["spawned"] == resp.json()["total"] == 1
+        (call,) = mock_popen.call_args_list
+        assert call.args[0][-2:] == ["--repo-id", str(rid)]
         repo = repo_store().get_repo_by_id(rid)
-        assert repo["clone_status"] == "cloned"
-        assert repo["local_path"] == str(tmp_path)
+        assert (repo["clone_status"], repo["local_path"]) == ("manual", "")
+
+        outcome = clone_ops.ensure_checkout(  # what that cloner does
+            repo, profile_name="clone_test_profile",
+            lock=lambda _id: contextlib.nullcontext(),
+            dir_lock=lambda _d: contextlib.nullcontext(),
+        )
+        assert "indexer.git_allowed_hosts" in outcome.error
+        assert clone_ops.checkout_state(repo_store().get_repo_by_id(rid)) == "missing"
 
     @pytest.mark.asyncio
     async def test_clone_all_endpoint_spawns_subprocess_for_https(
@@ -1183,11 +1188,11 @@ class TestCloneAllEndpoint:
 
 
 class TestUpdateRepoEndpoint:
-    """Tests for PATCH /api/repos/repos/{id} — edit repo without losing head_sha."""
+    """PATCH /api/repos/repos/{id}: another URL or branch asks for a full index."""
 
     @pytest.mark.asyncio
     async def test_update_repo_happy_path(self, migrated_pg):
-        """PATCH branch → 200; head_sha is preserved."""
+        """PATCH branch: 200, and the index of the old branch counts for nothing."""
         from src.db.pg import repo_store
 
         pid = repo_store().add_profile("edit_profile", "17.0", shared=True)
@@ -1213,10 +1218,9 @@ class TestUpdateRepoEndpoint:
         assert body["repo_id"] == rid
         assert "branch" in body["updated_fields"]
 
-        # head_sha must NOT be cleared
         repo = repo_store().get_repo_by_id(rid)
         assert repo["branch"] == "16.0"
-        assert repo["head_sha"] == "abc123deadbeef"
+        assert repo["head_sha"] is None, "the next index run is a full one"
 
     @pytest.mark.asyncio
     async def test_update_repo_404(self, migrated_pg):
@@ -1318,7 +1322,8 @@ class TestUpdateRepoEndpoint:
 
     @pytest.mark.asyncio
     async def test_update_repo_single_field_others_unchanged(self, migrated_pg):
-        """PATCH a single field leaves other fields + head_sha intact."""
+        """PATCH a single field leaves the others intact; what is sent back
+        unchanged is no edit and keeps head_sha."""
         from src.db.pg import repo_store
 
         pid = repo_store().add_profile("single_field_profile", "17.0", shared=True)
@@ -1345,7 +1350,13 @@ class TestUpdateRepoEndpoint:
         assert repo["branch"] == "16.0"
         assert repo["url"] == "https://github.com/odoo/odoo.git"
         assert repo["local_path"] == "/tmp/odoo_single"
-        assert repo["head_sha"] == "sha_single456"  # must NOT be cleared
+
+        repo_store().update_repo_head_sha(rid, "sha_single789")
+        async with _async_client(app) as client:
+            await client.patch(
+                f"/api/repos/repos/{rid}", json={"url": repo["url"], "branch": "16.0"},
+            )
+        assert repo_store().get_repo_by_id(rid)["head_sha"] == "sha_single789"
 
     @pytest.mark.asyncio
     async def test_update_repo_concurrent_uniqueviolation_returns_409(

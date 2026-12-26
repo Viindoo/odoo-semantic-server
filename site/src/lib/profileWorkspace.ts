@@ -7,6 +7,7 @@
 
 import { repoIndexState, type IndexRun, type RepoIndexFields } from './jobs';
 import type { LifecycleCounts } from './lifecycle';
+import { parseInstant } from './time';
 
 /**
  * 'missing': there is none and the next index run clones it. 'cloning': a git
@@ -196,7 +197,7 @@ export function profileBanner(p: WorkspaceProfile): ProfileBanner {
 function latestTimestamp(values: (string | null | undefined)[]): string | null {
   let best: string | null = null;
   for (const v of values) {
-    if (v && (best === null || new Date(v).getTime() > new Date(best).getTime())) best = v;
+    if (v && (best === null || parseInstant(v) > parseInstant(best))) best = v;
   }
   return best;
 }
