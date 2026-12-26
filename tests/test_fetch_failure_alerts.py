@@ -286,3 +286,24 @@ def test_a_failed_pre_scan_fetch_is_the_repos_latest_clone_log(tmp_path, monkeyp
     assert "older attempt" not in log
     assert "git fetch of" in log and log.rstrip().endswith(f"failed: {cause}")
 
+
+
+def test_what_needs_attention_never_carries_a_url_credential(monkeypatch):
+    """The lines go to stderr, the alert mail and the Web UI job row."""
+    from src.indexer.pipeline_repo import RepoCheckoutUnavailable
+
+    secret_url = "https://bot:s3cr3t-token@git.example.com/org/repo.git?private_token=abc123"
+    repo = {"id": 7, "url": secret_url, "local_path": "/nowhere"}
+    lc = pipeline_mod._empty_lifecycle()
+    monkeypatch.setattr(pipeline_mod, "repo_store", lambda: (_ for _ in ()).throw(RuntimeError()))
+
+    pipeline_mod._absorb_repo_lifecycle(
+        lc, repo, {"fetch": {"attempted": True, "failed": "no access", "persistent": True}},
+    )
+    pipeline_mod._report_unavailable_repo(lc, repo, RepoCheckoutUnavailable(repo, "clone failed"))
+
+    lines = lc["fetch_failed"] + lc["stale_repos"] + lc["unavailable_repos"]
+    assert len(lines) == 3
+    for line in lines:
+        assert "git.example.com/org/repo.git" in line
+        assert "s3cr3t-token" not in line and "abc123" not in line

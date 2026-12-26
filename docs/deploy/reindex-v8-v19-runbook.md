@@ -1001,6 +1001,7 @@ Xem `docs/deploy.md §12` và `docs/adr/0020-fernet-key-delivery.md` để biế
 `StrictHostKeyChecking=yes` is now enforced (replaces `accept-new`). GitHub, GitLab, and Bitbucket SSH host keys are pre-pinned in the bundled known_hosts. **Self-hosted or other forges are not pre-pinned** — any clone attempt against an unpinned host will be rejected with a `Host key verification failed` error.
 
 **Resolution (per-host, one-time):**
+0. Add the host name to the setting `indexer.git_allowed_hosts` (Admin > Settings > indexer); a URL on any other host is refused before SSH is tried (ADR-0035 D7).
 1. Obtain the SSH host key fingerprint from the forge admin:
    ```bash
    ssh-keyscan -H <your-forge-hostname> 2>/dev/null

@@ -12,6 +12,7 @@ public tests require ONLY astro_server.
 DB setup re-uses pg_conn + clean_browser from tests/conftest.py (inherited via
 pytest's conftest chain).
 """
+import json
 import os
 import signal
 import socket
@@ -130,8 +131,19 @@ def api_server(pg_conn, _ephemeral_pg_db):
     from cryptography.fernet import Fernet
 
     from src.db.migrate import run_migrations
+    from src.git_utils import ALLOWED_HOSTS_SETTING
+    from src.settings_registry import register_settings_idempotent
 
     run_migrations(pg_conn)
+    # The repositories the tests add are on made-up hosts. Stored before the
+    # server starts: it keeps a setting it has read for a minute.
+    register_settings_idempotent(pg_conn)
+    with pg_conn.cursor() as cur:
+        hosts = json.dumps({"v": ["github.com", "git.example.com", "2001:db8::1"]})
+        cur.execute(
+            "UPDATE app_settings SET value_json = %s::jsonb WHERE key = %s",
+            (hosts, ALLOWED_HOSTS_SETTING),
+        )
 
     pg_dsn = _ephemeral_pg_db
 

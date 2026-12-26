@@ -522,6 +522,35 @@ def test_the_reindex_log_rotates_without_moving_the_open_file():
     assert "create" not in directives
 
 
+def test_the_operations_page_and_docs_name_where_each_unit_logs():
+    """An operator sent to the journal for a unit that logs to a file finds
+    nothing there: for every unit, the runbooks read the journal only when the
+    unit writes to it, and the Operations page and deploy guide name the
+    reindex unit's own log file."""
+    logs = {}
+    for unit in _collect_service_files():
+        (out,) = _directive(unit, "StandardOutput")
+        logs[unit.stem] = out.split(":", 1)[1] if out.startswith(("append:", "file:")) else out
+    reindex_log = logs["odoo-semantic-reindex"]
+    assert reindex_log.startswith("/var/log/"), "positive control: a file-logged unit"
+
+    docs = REPO_ROOT / "docs"
+    wrong = []
+    for path in docs.rglob("*.md"):
+        text = path.read_text(encoding="utf-8")
+        for unit in re.findall(r"journalctl[^\n`]*? -u '?([a-z@-]+)", text):
+            if logs.get(unit, "journal") != "journal":
+                wrong.append(f"{path.relative_to(REPO_ROOT)}: journalctl -u {unit}")
+    assert not wrong, wrong
+
+    page = (REPO_ROOT / "site/src/pages/admin/operations.astro").read_text(encoding="utf-8")
+    guide = (docs / "deploy.md").read_text(encoding="utf-8")
+    for name, text in (("operations.astro", page), ("deploy.md", guide)):
+        named = set(re.findall(r"/var/log/[\w./-]*odoo-semantic-reindex\.log", text))
+        assert named == {reindex_log}, f"{name}: {named}"
+    assert "system journal" not in page
+
+
 def test_drift_audit_covers_the_alert_hook():
     script = (REPO_ROOT / "scripts" / "check-systemd-overrides.sh").read_text()
     assert '"osm-alert@.service"' in script

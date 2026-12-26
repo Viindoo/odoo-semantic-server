@@ -284,7 +284,10 @@ the branch (`16.0.1.0.0` on a 17.0 branch was keyed 16.0).
   operator must look, so systemd `OnFailure=` fires. (Amended by ADR-0057 P4 and
   its rule R6: which gates still trip, plus `unavailable_repos`,
   `stale_repos` and the `outages` fetch / embedder signals.) Details go to stderr and to
-  `repos.lifecycle_attention`.
+  `repos.lifecycle_attention`. A run started from the Web UI ends its job row
+  `attention` (not `done`, not `error`) with the same details in `error_msg`; a
+  tenant member reads a fixed text instead, the details can name other tenants'
+  repos.
 
 ### D7 - Who may still ship a module: decided per module (F48)
 
@@ -293,10 +296,10 @@ entity prune and the audit. An unsynced repo (`presence_head_sha` NULL or not it
 `head_sha`) blocks module M only when it may actually ship M:
 
 - it has ledger rows and its last observation had M (`had_name`);
-- it was never observed but has a checkout, and git tracks a manifest of M there
+- it was never observed but has a checkout (`clone_ops.checkout_state`), and git tracks a manifest of M there
   under the same version dispatch (`ships_name`), or git tracking of the checkout
   is unavailable (`checkout_unreadable`, fail-safe);
-- a never-observed repo with no checkout on disk never blocks (it wrote nothing;
+- a never-observed repo with no checkout never blocks (it wrote nothing;
   when cloned, its modules are simply added);
 - a repo whose version rule places it at another version ships nothing here.
 
@@ -455,7 +458,9 @@ finding; 2 = unknown profile; 1 = crash. It needs migration 0003.
 (`web_ui/routes/repos.py::_remove_repos_through_ledger`): take the profile lock
 (try once), each repo's git lock and `retire:<v>` of every affected version (each
 waited up to `WEBUI_LIFECYCLE_LOCK_WAIT_SECONDS`, 20 s; otherwise HTTP 409 with
-`Retry-After` and nothing changed), `mark_repo_removed`, then
+`Retry-After` and nothing changed), for a profile lock its row and check that no
+profile inherits from it (`RepoStore.profile_deletion`; otherwise HTTP 409 naming
+the child profiles and nothing changed), `mark_repo_removed`, then
 `reconcile.reconcile_removed_repos` (same per-name decision as D4, plus the
 removed repos' pre-ledger residue - a node with `Module.repo` = a removed repo's
 basename AND owned by a removed repo's profile, or profile-less with its

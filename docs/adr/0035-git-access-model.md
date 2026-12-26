@@ -1,7 +1,7 @@
 # ADR-0035 — Git Access Model: Subprocess CLI + Multi-Tenant Concurrency Policy
 
 **Date:** 2026-05-22
-**Status:** Accepted (D1-D4/D6 implemented in `src/git_utils.py` + `src/indexer/pipeline.py`; D5 partial-clone spike still open)
+**Status:** Accepted (D1-D4/D6/D7 implemented in `src/git_utils.py` + `src/indexer/pipeline.py`; D5 partial-clone spike still open)
 
 > Companion to [ADR-0034](0034-multi-tenant-pooled-isolation.md) (multi-tenant) and
 > [ADR-0008](0008-ssh-auto-clone.md) (SSH auto-clone). D3 supersedes ADR-0008's
@@ -43,6 +43,9 @@ Mutating ops (`clone`/`fetch`/`reset`/`checkout`) on the **same** repo from two 
 
 Add a Postgres advisory lock keyed **per-repo** (`lock_id` derived from `repo_id`) wrapping every mutation. Read-only ops (`rev-parse`, `diff --name-only`) need no lock and run concurrently, but **must not** run concurrently with a `reset`/`checkout` of the same repo. Cross-repo concurrency is naturally safe (separate working tree + `.git`).
 
+The on-demand cloner gives up at once on a held lock (the holder does its work); an index run
+waits for it (ADR-0008 D6), because it would otherwise read a tree that is being written.
+
 ### D3 — known_hosts pinning (replaces shared-file + `accept-new`)
 
 Today a **single shared** known_hosts file + `StrictHostKeyChecking=accept-new` (`git_utils.py:112-116`). Under concurrency this has two defects:
@@ -56,6 +59,8 @@ Pre-populate known_hosts with **pinned host keys** for the common forges (GitHub
 
 The clone is a read-only mirror; nobody edits the working tree. `reset --hard` avoids merge conflicts entirely and is the correct refresh primitive. It runs under the D2 per-repo lock. No `fetch`/`pull`/`reset` exists today — this defines the pattern for M13 WI-8.
 
+The fetch names the branch (`+refs/heads/<branch>:refs/remotes/origin/<branch>`), so a clone made with `--single-branch` follows another branch in place when the registered one is edited. In OSM's own clone directories the checked-out local branch is then renamed to it: the branch HEAD is on says which branch the files on disk are (`clone_ops.other_branch_on_disk`).
+
 ### D5 — Resource-bounded concurrency + evaluate partial clone
 
 Keep the existing worker cap (`ThreadPoolExecutor(max_workers=...)` in `src/manager/__main__.py`).
@@ -65,6 +70,17 @@ ADR-0008 D5 chose full clone (no `--depth=1`) because incremental diff needs his
 ### D6 — Timeout cleanup
 
 `subprocess.run(timeout=...)` SIGKILLs git mid-operation, possibly leaving `.git/*.lock`. Before any retry, remove stale lock files. Processes are reaped by `subprocess.run` (no `Popen` leak in the clone path).
+
+### D7 - Which hosts git talks to
+
+Tenant members register URLs and the server clones them, so the URL must not choose a host on the server's own network. One rule, `git_utils.git_host_problem`, allows the hosts of the setting `indexer.git_allowed_hosts` (admin-editable; default the forges whose SSH keys are pinned, D3) and nothing else. It is asked:
+
+- when the Web API registers or edits a URL (ADR-0008 D9), so the user reads why;
+- before every clone and every fetch into a clone directory of OSM's, so a row stored earlier or by the command line, or a host taken off the setting, is covered. A refused fetch is a failed fetch: the last fetched state stays indexed.
+
+The host is compared by name (exact, case-insensitive, any port). A URL whose host two parsers could read differently has none. A local path and `file://` are the host `localhost`. A checkout registered by path is its admin's and is fetched from wherever its remote is.
+
+A name on the list must not lead elsewhere: git runs with `http.followRedirects=false` for every clone and fetch, so a URL the server redirects must be registered as the one it leads to (GitLab: with `.git`; a renamed repository: its new URL). Git LFS downloads nothing (`GIT_LFS_SKIP_SMUDGE=1`): its server is named by a file of the repository, and the index reads no LFS content.
 
 ## Consequences
 

@@ -528,6 +528,77 @@ def _lock_ids(kind: str, *, repo_id: int = 0, profile: str = "") -> int:
 
 
 @pytest.mark.asyncio
+async def test_deleting_a_profile_others_inherit_from_answers_409_and_changes_nothing(
+    stores, writer, tmp_path,
+):
+    """profiles.parent_profile_id is ON DELETE RESTRICT: the refusal names the
+    children and comes before anything irreversible, so the parent keeps its
+    repo, ledger rows, nodes and embeddings."""
+    conn, driver = stores
+    pa = ls.add_profile("pa_99")
+    _repo(tmp_path, writer, profile_id=pa, profile="pa_99", basename="addons_a",
+          modules=(AI, RAG), head="h1")
+    ls.seed_embedding(RAG, "pa_99")
+    from src.db.pg import repo_store
+    for child in ("heir_b_99", "heir_a_99"):
+        repo_store().add_profile(child, V, parent_id=pa, shared=True)
+    pg_before, graph_before = _pg_snapshot(conn), ls.graph_snapshot(driver)
+    assert graph_before and pg_before["ledger"], "positive control"
+
+    async with _client(create_app()) as client:
+        resp = await client.delete(f"/api/repos/profiles/{pa}")
+
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["children"] == ["heir_a_99", "heir_b_99"]
+    assert "heir_a_99" in resp.json()["error"]
+    assert _pg_snapshot(conn) == pg_before
+    assert ls.graph_snapshot(driver) == graph_before
+
+
+@pytest.mark.asyncio
+async def test_no_child_can_join_a_profile_while_its_index_data_is_being_removed(
+    stores, writer, tmp_path, monkeypatch,
+):
+    """A child created between the check and the Postgres delete would make the
+    delete fail after the index data is gone: the creation waits for the delete
+    instead, and then finds no parent."""
+    import threading
+
+    from src.db.pg import repo_store
+    from src.web_ui.routes import repos as repos_module
+
+    conn, driver = stores
+    pa = ls.add_profile("pa_99")
+    _repo(tmp_path, writer, profile_id=pa, profile="pa_99", basename="addons_a",
+          modules=(AI, RAG), head="h1")
+    outcome: list = []
+
+    def _create_child():
+        try:
+            outcome.append(repo_store().add_profile("late_99", V, parent_id=pa, shared=True))
+        except ValueError as exc:
+            outcome.append(exc)
+
+    creator = threading.Thread(target=_create_child)
+    reconcile = repos_module._reconcile_removed
+
+    def _reconcile_with_a_racing_child(*args, **kwargs):
+        creator.start()
+        creator.join(timeout=1)
+        return reconcile(*args, **kwargs)
+
+    monkeypatch.setattr(repos_module, "_reconcile_removed", _reconcile_with_a_racing_child)
+    async with _client(create_app()) as client:
+        resp = await client.delete(f"/api/repos/profiles/{pa}")
+    creator.join(timeout=10)
+
+    assert resp.status_code == 200, resp.text
+    assert len(outcome) == 1 and isinstance(outcome[0], ValueError), outcome
+    assert _pg_snapshot(conn)["repos"] == []
+    assert ls.module_node(driver, RAG) is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("target", "lock"), [
     ("repo", "ledger"), ("repo", "git"), ("profile", "ledger"), ("profile", "git"),
 ])

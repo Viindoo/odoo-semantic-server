@@ -7,7 +7,10 @@ full clone (no --depth=1).
 Per ADR-0035 D3: pre-pinned known_hosts for common forges (GitHub/GitLab/Bitbucket)
 + StrictHostKeyChecking=yes replaces accept-new (TOFU removed).
 
-Per ADR-0035 D4: repo refresh = git fetch + git reset --hard origin/<branch>.
+Per ADR-0035 D4: repo refresh = git fetch of the branch + git reset --hard
+origin/<branch>.
+Per ADR-0035 D7: ``git_host_problem`` is the one rule on which hosts OSM clones
+and fetches from, and git follows no HTTP redirect.
 Per ADR-0035 D6: stale .git/*.lock cleanup before retry after SIGKILL.
 
 Scan-truth helpers (ADR-0056): ``list_tracked_manifests`` (the git-tracked
@@ -120,14 +123,81 @@ def is_ssh_url(url: str) -> bool:
     return bool(_SSH_URL_RE.match(url.strip()))
 
 
+# The setting naming the hosts OSM clones and fetches from (ADR-0035 D7).
+ALLOWED_HOSTS_SETTING = "indexer.git_allowed_hosts"
+# [user@]host:path, any user; the host may be a bracketed IPv6 address.
+_SCP_ANY_USER_RE = re.compile(r"^(?:[^/:@]+@)?(\[[0-9A-Fa-f:.]+\]|[^/:@\[\]]+):")
+# Characters that, after the host of an ssh URL, make git read another host.
+_SSH_HOST_MARKS = frozenset("@[]")
+# The host of a URL that names a place on this machine (a path, ``file://``).
+_THIS_MACHINE = "localhost"
+
+
+def _git_host(url: str) -> str | None:
+    """The host git contacts for *url* (lower case), ``localhost`` for a local
+    path or ``file://``, None when it cannot be told for certain."""
+    url = url.strip()
+    if "://" in url:
+        try:
+            parsed = urlparse(url)
+            host = parsed.hostname
+        except ValueError:
+            return None
+        if parsed.scheme == "file":
+            return _THIS_MACHINE
+        if not parsed.netloc:
+            return None
+        # Two "@" or a backslash: parsers disagree on where the host starts.
+        if parsed.netloc.count("@") > 1 or "\\" in parsed.netloc:
+            return None
+        # What git hands to ssh: it decodes the URL first and looks for "@[" in
+        # all of it, so a "%" anywhere, or one of "@[]" after the host, can
+        # name another host than the one read here.
+        if parsed.scheme not in ("http", "https") and (
+            "%" in url or _SSH_HOST_MARKS.intersection(url.split(parsed.netloc, 1)[1])
+        ):
+            return None
+    else:
+        scp = _SCP_ANY_USER_RE.match(url)
+        if not scp:
+            return _THIS_MACHINE if url.startswith(("/", ".", "~")) else None
+        if _SSH_HOST_MARKS.intersection(url[scp.end():]):
+            return None  # as above: "x@[host]" in the path is the host for git
+        host = scp.group(1).strip("[]")
+    return host.lower().rstrip(".") if host else None
+
+
+def git_host_problem(url: str) -> str | None:
+    """Why OSM does not clone or fetch *url*, or None when its host is one of the
+    setting ``indexer.git_allowed_hosts`` (ADR-0035 D7).
+
+    The one rule on which git hosts OSM talks to: applied when the Web API
+    registers a URL (:func:`repo_url_problem`) and whenever OSM clones or
+    fetches into a clone directory of its own (``src.clone_ops``). A local path
+    and ``file://`` count as the host ``localhost``.
+    """
+    from src.settings import get_setting
+
+    host = _git_host(url)
+    allowed = {str(h).strip().lower().rstrip(".") for h in get_setting(ALLOWED_HOSTS_SETTING)}
+    if host is not None and host in allowed:
+        return None
+    named = f"host {host}" if host else "host of this URL"
+    return (
+        f"The {named} is not one OSM clones from. An admin can add it to the setting "
+        f"{ALLOWED_HOSTS_SETTING}."
+    )
+
+
 def repo_url_problem(url: str) -> str | None:
     """Why the Web API refuses to register *url*, or None for a URL it registers.
 
     Registered: ``https://host/path``, ``http://host/path``,
     ``ssh://[user@]host/path`` and ``git@host:path``, without spaces or control
-    characters, whose last path segment (minus ``.git``) names a directory the
-    clone can live in. Everything else - a local path, ``file://``, another
-    remote helper, a string git would read as an option - is refused.
+    characters, on a host OSM clones from (:func:`git_host_problem`), whose last
+    path segment (minus ``.git``) names a directory the clone can live in.
+    Everything else - a local path, ``file://``, another remote helper, a string
+    git would read as an option - is refused.
 
     *url* is judged as given: callers strip it first. CLI registration of a
     checkout by path does not use this rule.
@@ -156,7 +226,7 @@ def repo_url_problem(url: str) -> str | None:
     name = _clone_name(url)  # empty when the URL has no path
     if not name or name in _UNUSABLE_CLONE_NAMES:
         return "Repository URL must end in a repository name."
-    return None
+    return git_host_problem(url)
 
 
 def _clone_name(url: str) -> str:
@@ -227,6 +297,44 @@ def _known_hosts_path() -> Path:
     return kh
 
 
+# A redirect would take git to a host the rule on hosts never saw (ADR-0035 D7).
+# It also turns off the alternates a "dumb" HTTP server may name.
+_NO_REDIRECT = ("-c", "http.followRedirects=false")
+
+
+@contextlib.contextmanager
+def _git_env(private_key_pem: bytes | None):
+    """The environment of a git command that talks to a remote.
+
+    With *private_key_pem*: ``GIT_SSH_COMMAND`` naming a ``0600`` temporary key
+    file, removed on exit (ADR-0008 D2, D3), and the pinned host keys (ADR-0035
+    D3). Git LFS downloads nothing: its server is named by a file of the
+    repository, not by the URL the host rule judged (ADR-0035 D7).
+    """
+    env = {**os.environ, "GIT_LFS_SKIP_SMUDGE": "1"}
+    if private_key_pem is None:
+        yield env
+        return
+    fd, tmp_path = tempfile.mkstemp(prefix="osm-ssh-", suffix=".key")
+    try:
+        try:
+            os.fchmod(fd, 0o600)  # belt-and-suspenders
+            os.write(fd, private_key_pem)
+            if not private_key_pem.endswith(b"\n"):
+                os.write(fd, b"\n")
+        finally:
+            os.close(fd)
+        env["GIT_SSH_COMMAND"] = (
+            f"ssh -i {tmp_path} "
+            f"-o StrictHostKeyChecking=yes "
+            f"-o UserKnownHostsFile={_known_hosts_path()}"
+        )
+        yield env
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp_path)
+
+
 def _run_git(cmd: list[str], *, env: dict, timeout: float) -> None:
     """Run a git command that makes or updates a checkout.
 
@@ -272,6 +380,9 @@ _GIT_BOILERPLATE = (
 _GIT_GENERIC = "fatal: Could not read from remote repository."
 
 
+_HTTP_REDIRECT_RE = re.compile(r"The requested URL returned error: 30\d")
+
+
 def redact_url_secrets(text: str) -> str:
     """*text* without what a URL can carry that is secret: its user info and
     its query string."""
@@ -287,8 +398,10 @@ def git_failure_reason(exc: subprocess.CalledProcessError | subprocess.TimeoutEx
     last other line (ssh prints ``Permission denied (publickey).`` bare).
     """
     cmd = [str(part) for part in exc.cmd] if isinstance(exc.cmd, (list, tuple)) else []
-    verb = cmd[3] if cmd[1:2] == ["-C"] else (cmd[1] if len(cmd) > 1 else "")
-    command = f"git {verb}".strip()
+    verb = 1
+    while cmd[verb:verb + 1] in (["-C"], ["-c"]):
+        verb += 2
+    command = f"git {cmd[verb]}" if len(cmd) > verb else "git"
     if isinstance(exc, subprocess.TimeoutExpired):
         return f"{command} did not finish within {exc.timeout:g} seconds"
     stderr = exc.stderr or b""
@@ -308,6 +421,11 @@ def git_failure_reason(exc: subprocess.CalledProcessError | subprocess.TimeoutEx
         reason = _GIT_GENERIC
     else:
         reason = f"{command} failed without saying why; see the log of the run"
+    if _HTTP_REDIRECT_RE.search(reason):
+        reason += (
+            " (the server redirects this URL and OSM follows no redirect: register the "
+            "URL it leads to)"
+        )
     return redact_url_secrets(" ".join(reason.split()))
 
 
@@ -343,39 +461,13 @@ def clone_repo(
         raise FileExistsError(f"target dir non-empty: {target_dir}")
     target_dir.parent.mkdir(parents=True, exist_ok=True)
 
-    env = {**os.environ}
-    tmp_path: str | None = None
-
-    try:
-        if private_key_pem is not None and is_ssh_url(url):
-            fd, tmp_path = tempfile.mkstemp(prefix="osm-ssh-", suffix=".key")
-            try:
-                os.fchmod(fd, 0o600)  # belt-and-suspenders
-                os.write(fd, private_key_pem)
-                if not private_key_pem.endswith(b"\n"):
-                    os.write(fd, b"\n")
-            finally:
-                os.close(fd)
-            kh = _known_hosts_path()
-            # ADR-0035 D3: StrictHostKeyChecking=yes (pinned keys, no TOFU).
-            env["GIT_SSH_COMMAND"] = (
-                f"ssh -i {tmp_path} "
-                f"-o StrictHostKeyChecking=yes "
-                f"-o UserKnownHostsFile={kh}"
-            )
-
+    with _git_env(private_key_pem if is_ssh_url(url) else None) as env:
         # D5: full clone, no --depth=1
         cmd = [
-            "git", "clone", "--branch", branch, "--single-branch",
+            "git", *_NO_REDIRECT, "clone", "--branch", branch, "--single-branch",
             "--", url, str(target_dir),  # "--": the url is never read as an option
         ]
         _run_git(cmd, env=env, timeout=timeout)
-    finally:
-        if tmp_path is not None:
-            try:
-                os.unlink(tmp_path)
-            except FileNotFoundError:
-                pass  # best-effort cleanup
 
 
 def _clean_git_locks(repo_path: Path) -> None:
@@ -406,7 +498,8 @@ def refresh_repo(
     private_key_pem: bytes | None,
     timeout: int | None = None,
 ) -> None:
-    """Refresh a cloned read-only mirror via ``git fetch`` + ``git reset --hard``.
+    """Bring a cloned read-only mirror to the tip of *branch* via ``git fetch`` of
+    that branch + ``git reset --hard``, whatever branch it was cloned with.
 
     Per ADR-0035 D4: never ``pull`` or ``merge`` — the working tree is a
     read-only mirror so ``reset --hard origin/<branch>`` is the correct
@@ -435,49 +528,58 @@ def refresh_repo(
     # Clean stale lock files before any mutating op (ADR-0035 D6).
     _clean_git_locks(local_path)
 
-    env = {**os.environ}
-    tmp_path: str | None = None
-
-    try:
-        if private_key_pem is not None:
-            fd, tmp_path = tempfile.mkstemp(prefix="osm-ssh-", suffix=".key")
-            try:
-                os.fchmod(fd, 0o600)
-                os.write(fd, private_key_pem)
-                if not private_key_pem.endswith(b"\n"):
-                    os.write(fd, b"\n")
-            finally:
-                os.close(fd)
-            kh = _known_hosts_path()
-            # ADR-0035 D3: StrictHostKeyChecking=yes (pinned keys, no TOFU).
-            env["GIT_SSH_COMMAND"] = (
-                f"ssh -i {tmp_path} "
-                f"-o StrictHostKeyChecking=yes "
-                f"-o UserKnownHostsFile={kh}"
-            )
-
-        repo_str = str(local_path)
-
-        # Step 1: fetch all refs from remote (network op — may take time on large repos).
-        fetch_cmd = ["git", "-C", repo_str, "fetch", "--prune", "origin"]
-        _run_git(fetch_cmd, env=env, timeout=timeout)
+    repo = ["git", "-C", str(local_path)]
+    remote_ref = f"refs/remotes/origin/{branch}"
+    _drop_refs_in_the_way(local_path, branch)
+    with _git_env(private_key_pem) as env:
+        # Step 1: fetch the branch (network op - may take time on large repos).
+        # Named, so a clone made with --single-branch follows another branch in
+        # place; the refspec it was cloned with is not read.
+        _run_git(
+            [*repo, *_NO_REDIRECT, "fetch", "origin", f"+refs/heads/{branch}:{remote_ref}"],
+            env=env, timeout=timeout,
+        )
 
         # Step 2: hard-reset to the fetched branch tip.
         # reset --hard is safe here: the clone is a read-only mirror; nobody
-        # edits the working tree.
-        reset_cmd = [
-            "git", "-C", repo_str,
-            "reset", "--hard", f"origin/{branch}",
-        ]
-        # reset --hard is local (no network) — use TIMEOUT_GIT_DIFF as a tight bound.
-        _run_git(reset_cmd, env=env, timeout=TIMEOUT_GIT_DIFF)
+        # edits the working tree. It is local (no network) - use TIMEOUT_GIT_DIFF
+        # as a tight bound.
+        _run_git(
+            [*repo, "reset", "--hard", remote_ref], env=env, timeout=TIMEOUT_GIT_DIFF,
+        )
 
-    finally:
-        if tmp_path is not None:
-            try:
-                os.unlink(tmp_path)
-            except FileNotFoundError:
-                pass  # best-effort cleanup
+
+def _drop_refs_in_the_way(repo: Path, branch: str) -> None:
+    """Delete the remote-tracking refs git cannot keep next to
+    ``origin/<branch>``: ``a`` and ``a/b`` do not exist together, and the remote
+    has replaced one by the other."""
+    known = _git_out(repo, "for-each-ref", "--format=%(refname)", "refs/remotes/origin/")
+    wanted = f"refs/remotes/origin/{branch}"
+    for ref in (known or "").splitlines():
+        if wanted.startswith(f"{ref}/") or ref.startswith(f"{wanted}/"):
+            _git_out(repo, "update-ref", "-d", ref)
+
+
+def checked_out_branch(local_path: Path | str) -> str | None:
+    """The branch HEAD of *local_path* is on; None when it is detached or not a
+    git repository.
+
+    Read from the full ref: git's own short form of it is ``heads/17.0`` as soon
+    as a tag is called ``17.0`` too.
+    """
+    ref = (_git_out(Path(local_path), "symbolic-ref", "--quiet", "HEAD") or "").strip()
+    return ref.removeprefix("refs/heads/") if ref.startswith("refs/heads/") else None
+
+
+def name_checked_out_branch(local_path: Path | str, branch: str) -> None:
+    """Rename the checked-out branch to *branch*, so :func:`checked_out_branch`
+    says which branch the files on disk are. No-op on a detached HEAD."""
+    current = checked_out_branch(local_path)
+    if current is not None and current != branch:
+        _run_git(
+            ["git", "-C", str(local_path), "branch", "-M", "--", branch],
+            env={**os.environ}, timeout=TIMEOUT_GIT_DIFF,
+        )
 
 
 def _git_out(repo: Path, *args: str, timeout: int = TIMEOUT_GIT_DIFF) -> str | None:
@@ -656,5 +758,4 @@ def head_matches_remote_branch(local_path: Path | str, branch: str | None) -> bo
     )
     if remote is not None:
         return head.strip() == remote.strip()
-    current = _git_out(repo, "symbolic-ref", "--quiet", "--short", "HEAD")
-    return current is not None and current.strip() == branch
+    return checked_out_branch(repo) == branch

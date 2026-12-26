@@ -900,7 +900,8 @@ class ModulePresenceStore:
         These are candidates: ``reconcile.PotentialOwners`` narrows a
         never-synced repo to the names its checkout actually tracks. Keys:
         repo_id, repo_url, repo_basename, repo_branch, profile_name,
-        profile_version, head_sha, presence_head_sha, local_path, why.
+        profile_version, head_sha, presence_head_sha, and why, plus the
+        ``repos`` columns ``clone_ops.checkout_state`` reads.
         """
         with self._conn(conn) as c:
             return self._fetch_all(
@@ -911,7 +912,8 @@ class ModulePresenceStore:
                            AS repo_basename,
                        r.branch AS repo_branch, p.name AS profile_name,
                        p.odoo_version AS profile_version, r.head_sha,
-                       r.presence_head_sha, r.local_path,
+                       r.presence_head_sha,
+                       r.url, r.local_path, r.clone_status, r.last_indexed_at,
                        CASE WHEN mp.id IS NOT NULL THEN 'had_name' ELSE 'never_synced' END
                            AS why
                 FROM repos r
@@ -1306,9 +1308,10 @@ class ModulePresenceStore:
 
         ``synced`` is True only when ``presence_head_sha`` equals ``head_sha``.
         Keys: repo_id, profile_name, repo_url, repo_basename, head_sha,
-        presence_head_sha, local_path, repo_branch, profile_version, synced
+        presence_head_sha, repo_branch, profile_version, synced
         (the branch and profile version feed the version rule of the
-        reconcile's checkout evidence).
+        reconcile's checkout evidence), plus the ``repos`` columns
+        ``clone_ops.checkout_state`` reads.
         """
         with self._conn(conn) as c:
             return self._fetch_all(
@@ -1317,7 +1320,8 @@ class ModulePresenceStore:
                 SELECT r.id AS repo_id, p.name AS profile_name, r.url AS repo_url,
                        regexp_replace(regexp_replace(r.local_path, '/+$', ''), '^.*/', '')
                            AS repo_basename,
-                       r.head_sha, r.presence_head_sha, r.local_path,
+                       r.head_sha, r.presence_head_sha,
+                       r.url, r.local_path, r.clone_status, r.last_indexed_at,
                        r.branch AS repo_branch, p.odoo_version AS profile_version,
                        (r.presence_head_sha IS NOT NULL
                         AND r.presence_head_sha = r.head_sha) AS synced

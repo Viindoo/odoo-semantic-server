@@ -5,22 +5,13 @@ import subprocess
 from pathlib import Path
 
 from src.constants import TIMEOUT_GIT_SCAN
+from src.git_utils import checked_out_branch
 
 
 def get_git_branch(repo_path: str) -> str | None:
-    """Return the current git branch of a repo path. Returns None if not a git repo."""
-    try:
-        # Use symbolic-ref to handle unborn branches (newly created repos)
-        result = subprocess.run(
-            ["git", "-C", repo_path, "symbolic-ref", "--short", "HEAD"],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        branch = result.stdout.strip()
-        return branch if branch else None
-    except Exception:
-        return None
+    """Return the current git branch of a repo path (an unborn one too). Returns
+    None if not a git repo."""
+    return checked_out_branch(repo_path)
 
 
 def get_module_commit_sha(repo_path: Path, module_relpath: Path) -> str | None:

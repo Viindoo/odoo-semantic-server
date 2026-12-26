@@ -399,6 +399,50 @@ EXIT_LIFECYCLE_ATTENTION = 3
 EXIT_AUDIT_FINDINGS = 4
 
 
+def _lifecycle_attention_lines(lifecycle: dict) -> list[str]:
+    """What needs an operator, one ``<key>: <item>`` line each; empty when the
+    run's lifecycle is clean. Printed to stderr and kept on the job row."""
+    if not lifecycle.get("needs_attention"):
+        return []
+    lines = [
+        f"{key}: {item}"
+        for key in ("gates_tripped", "undecidable", "errors", "unavailable_repos",
+                    "stale_repos", "stale_propagation", "outages")
+        for item in lifecycle.get(key) or []
+    ]
+    # The embedding gate id names no profile; say which ones it holds (#381 F3).
+    for report in lifecycle.get("reports") or []:
+        held = report.get("embedding_orphans_held") or []
+        if not held:
+            continue
+        profiles = sorted({
+            g["profile"] if isinstance(g, dict) else g[1] for g in held
+        })
+        lines.append(
+            f"embedding_orphans_held: {report.get('odoo_version')}: "
+            f"{len(held)} group(s) of profile(s) {', '.join(profiles)}"
+            + embedding_sweep_hint(
+                str(report.get("odoo_version")), report.get("embedding_sweep_run_profile"),
+            )
+        )
+    return lines
+
+
+# Characters of the attention lines kept on the job row; the job log has all.
+_JOB_ATTENTION_MAX_CHARS = 4000
+
+
+def _final_job_state(lifecycle: dict) -> dict:
+    """``status`` (and ``error_msg``) of a run in which no repo or profile failed:
+    ``done``, or ``attention`` with what needs an operator (exit 3)."""
+    if not lifecycle.get("needs_attention"):
+        return {"status": "done"}
+    text = "\n".join(_lifecycle_attention_lines(lifecycle)) or "Lifecycle needs attention."
+    if len(text) > _JOB_ATTENTION_MAX_CHARS:
+        text = text[:_JOB_ATTENTION_MAX_CHARS] + "\n... (the rest is in the job log)"
+    return {"status": "attention", "error_msg": text}
+
+
 def _lifecycle_exit_code(lifecycle: dict, *, run_failed: bool = False) -> int:
     """0, or EXIT_LIFECYCLE_ATTENTION when the run's module lifecycle needs an
     operator: a safety gate tripped, a name was undecidable, the reconcile
@@ -410,7 +454,8 @@ def _lifecycle_exit_code(lifecycle: dict, *, run_failed: bool = False) -> int:
     the run failed, or the embedder returned no vector all run), or a repo's
     cross-repo propagation could not be recorded in two consecutive runs
     (``stale_propagation``). The details go to stderr; the per-repo text is in
-    ``repos.lifecycle_attention``. A propagation not recorded once
+    ``repos.lifecycle_attention``, and on the Web UI job, if any
+    (:func:`_final_job_state`). A propagation not recorded once
     (``propagation_unrecorded``: the repo keeps its head_sha and the next run
     repeats it) is printed to stderr without changing the exit code.
 
@@ -434,26 +479,8 @@ def _lifecycle_exit_code(lifecycle: dict, *, run_failed: bool = False) -> int:
     if not lifecycle.get("needs_attention"):
         return code
     print(f"Lifecycle needs attention (exit {code}):", file=sys.stderr)
-    for key in ("gates_tripped", "undecidable", "errors", "unavailable_repos",
-                "stale_repos", "stale_propagation", "outages"):
-        for item in lifecycle.get(key) or []:
-            print(f"  {key}: {item}", file=sys.stderr)
-    # The embedding gate id names no profile; say which ones it holds (#381 F3).
-    for report in lifecycle.get("reports") or []:
-        held = report.get("embedding_orphans_held") or []
-        if not held:
-            continue
-        profiles = sorted({
-            g["profile"] if isinstance(g, dict) else g[1] for g in held
-        })
-        print(
-            f"  embedding_orphans_held: {report.get('odoo_version')}: "
-            f"{len(held)} group(s) of profile(s) {', '.join(profiles)}"
-            + embedding_sweep_hint(
-                str(report.get("odoo_version")), report.get("embedding_sweep_run_profile"),
-            ),
-            file=sys.stderr,
-        )
+    for line in _lifecycle_attention_lines(lifecycle):
+        print(f"  {line}", file=sys.stderr)
     return code
 
 
@@ -641,8 +668,8 @@ def main(argv: list[str] | None = None) -> int:
                 if job_id is not None:
                     _track_job(
                         pg, job_id,
-                        status="done",
                         finished_at=datetime.now(UTC),
+                        **_final_job_state(lifecycle),
                     )
             except BaseException as e:
                 if job_id is not None and not isinstance(e, SystemExit):

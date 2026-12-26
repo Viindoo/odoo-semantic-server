@@ -52,6 +52,23 @@ class ProfileInputError(ValueError):
     """
 
 
+class ProfileHasChildrenError(ValueError):
+    """Raised when a profile cannot be deleted because other profiles inherit
+    from it (``profiles.parent_profile_id`` is ``ON DELETE RESTRICT``).
+
+    ``children`` holds their names, sorted.
+
+    HTTP mapping: 409 Conflict.
+    """
+
+    def __init__(self, profile_name: str, children: list[str]):
+        super().__init__(
+            f"Cannot delete profile {profile_name!r}: it is the parent of "
+            f"{', '.join(children)}. Change their parent, or delete them, first."
+        )
+        self.children = children
+
+
 class RepoNotFoundError(KeyError):
     """Raised when a referenced repo ID does not exist in the database."""
 

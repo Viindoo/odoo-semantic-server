@@ -22,7 +22,6 @@ import subprocess
 import sys
 import textwrap
 from pathlib import Path
-from urllib.parse import urlparse
 
 import psycopg2
 
@@ -495,32 +494,12 @@ def _cmd_seed_master_data(args, conn) -> int:
     return 0
 
 
-def _short_circuit_file_url(repo_id: int, url: str) -> bool:
-    """If *url* is a file:// URL pointing to an existing directory, mark it cloned.
-
-    Returns True if short-circuited (no subprocess needed), False otherwise.
-    """
-    parsed = urlparse(url)
-    if parsed.scheme != "file":
-        return False
-    # urlparse puts the path in .path; netloc is empty for file:///abs/path,
-    # or carries the host for file://host/abs/path (uncommon).
-    local_path = parsed.netloc + parsed.path if parsed.netloc else parsed.path
-    if not Path(local_path).is_dir():
-        return False
-    repo_store().update_repo_local_path(repo_id, local_path)
-    repo_store().set_clone_status(repo_id, "cloned")
-    return True
-
-
 def _cmd_clone_profile(args, conn) -> int:  # noqa: ARG001 (conn unused but required by dispatch)
     """Clone the profile's repos that have no checkout and that OSM may clone
     (``clone_ops.checkout_state`` = 'missing'): never one whose directory is
     there or one registered by path.
 
-    Short-circuits file:// URLs that point to existing local directories by
-    marking them 'cloned' directly (no subprocess).  All other URLs are cloned
-    by spawning ``python -m src.cloner --repo-id <id>`` subprocesses, capped
+    Each is cloned by a ``python -m src.cloner --repo-id <id>`` subprocess, capped
     to ``--max-parallel`` concurrent workers.
     """
     profile_name: str = args.profile_name
@@ -541,8 +520,7 @@ def _cmd_clone_profile(args, conn) -> int:  # noqa: ARG001 (conn unused but requ
     # 2. Only the repos missing a checkout OSM may make
     repos = [
         r for r in all_repos
-        if clone_ops.checkout_state(r.get("local_path"), r.get("clone_status"))
-        == clone_ops.CHECKOUT_MISSING
+        if clone_ops.checkout_state(r) == clone_ops.CHECKOUT_MISSING
     ]
 
     # 3. Assign ssh_key_id when requested and not already set
@@ -565,17 +543,14 @@ def _cmd_clone_profile(args, conn) -> int:  # noqa: ARG001 (conn unused but requ
         return 0
 
     cloned = 0
-    short_circuited = 0
     failed = 0
 
     def _clone_one(item: tuple[int, str]) -> str:
-        """Worker: clone one repo; returns 'short', 'ok', or 'error'."""
+        """Worker: clone one repo; returns 'ok' or 'error'."""
         idx, repo = item
         repo_id: int = repo["id"]
         url: str = repo["url"]
         print(f"[{idx}/{total}] cloning {url}")
-        if _short_circuit_file_url(repo_id, url):
-            return "short"
         result = subprocess.run(
             [sys.executable, "-m", "src.cloner", "--repo-id", str(repo_id)],
             capture_output=True,
@@ -596,16 +571,13 @@ def _cmd_clone_profile(args, conn) -> int:  # noqa: ARG001 (conn unused but requ
         }
         for fut in concurrent.futures.as_completed(futures):
             outcome = fut.result()
-            if outcome == "short":
-                short_circuited += 1
-                cloned += 1
-            elif outcome == "ok":
+            if outcome == "ok":
                 cloned += 1
             else:
                 failed += 1
 
     print(
-        f"Cloned: {cloned} | Short-circuited: {short_circuited} | Failed: {failed}"
+        f"Cloned: {cloned} | Failed: {failed}"
     )
     return 0 if failed == 0 else 1
 
@@ -659,6 +631,12 @@ def _cmd_apply_preset_write(
                 url=r["url"],
                 branch=r["branch"],
                 local_path=r["local_path"],
+                # In OSM's clones folder only a "cloned" row has a checkout: the
+                # directory (it exists, checked above) is the one the admin names.
+                clone_status=(
+                    clone_ops.STATUS_CLONED
+                    if clone_ops.is_managed_clone_dir(r["local_path"]) else "manual"
+                ),
             )
         except CloneDirConflictError as e:
             print(f"✗ Repo {r['url']}@{r['branch']}: {e}", file=sys.stderr)
@@ -873,9 +851,8 @@ def main(argv: list[str] | None = None) -> int:
         "clone-profile",
         help="Clone all pending/manual/error repos for a profile",
         epilog=textwrap.dedent("""
-            Short-circuits file:// URLs pointing to existing local directories
-            (marks them 'cloned' without running git clone — required for the
-            48 seed repos that already live on disk).
+            Repositories already on disk are registered with apply-preset
+            (--repo-map URL=PATH); nothing is cloned for them.
 
             Examples:
               python -m src.manager clone-profile odoo17

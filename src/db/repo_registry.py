@@ -12,6 +12,7 @@ from src.constants import WEBUI_LIFECYCLE_LOCK_WAIT_SECONDS
 from src.db.exceptions import (
     CloneDirConflictError,
     ProfileCycleError,
+    ProfileHasChildrenError,
     ProfileIndexedError,
     ProfileInputError,
     ProfileNameConflictError,
@@ -219,6 +220,73 @@ def _refuse_shared_clone_dir(
             continue
         if wanted in (_normal_dir(other_path), _managed_dir(profile_name, other_url)):
             raise CloneDirConflictError(other_url, other_branch)
+
+
+class ProfileDeletion:
+    """Delete a profile in two steps: enter once it is certain that the delete
+    is allowed, then :meth:`delete`.
+
+    Entering locks the profile row ``FOR UPDATE`` on a connection of its own and
+    raises ValueError (no such profile) or :class:`ProfileHasChildrenError`.
+    Until the block ends no other session can add a child to the profile
+    (creating or re-parenting a profile locks the parent row), so the
+    ``ON DELETE RESTRICT`` of ``profiles.parent_profile_id`` cannot refuse the
+    delete after the caller removed the profile's index data. Leaving the block
+    commits, or rolls back when it raised.
+    """
+
+    def __init__(self, pool: PgPool, profile_id: int) -> None:
+        self._pool = pool
+        self._profile_id = profile_id
+        self._conn = None
+
+    def __enter__(self) -> "ProfileDeletion":
+        self._conn = psycopg2.connect(self._pool.dsn)
+        try:
+            row = self._fetch(
+                "SELECT name FROM profiles WHERE id = %s FOR UPDATE",
+            )
+            if not row:
+                raise ValueError(f"profile id={self._profile_id} not found")
+            children = self._fetch(
+                "SELECT name FROM profiles WHERE parent_profile_id = %s ORDER BY name",
+            )
+            if children:
+                raise ProfileHasChildrenError(row[0]["name"], [c["name"] for c in children])
+        except BaseException:
+            self._conn.close()  # rolls back
+            raise
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        try:
+            if exc_type is None:
+                self._conn.commit()
+        finally:
+            self._conn.close()
+
+    def _fetch(self, sql: str) -> list[dict]:
+        return self._pool.fetch_all(self._conn, sql, (self._profile_id,))
+
+    def delete(self) -> dict:
+        """Delete the row; its repos go by FK cascade. See
+        :meth:`RepoStore.delete_profile` for the returned dict."""
+        repos = self._fetch(
+            "SELECT r.local_path, p.odoo_version FROM repos r"
+            " JOIN profiles p ON r.profile_id = p.id WHERE r.profile_id = %s",
+        )
+        with self._conn.cursor() as cur:
+            cur.execute("DELETE FROM profiles WHERE id = %s", (self._profile_id,))
+        return {
+            "repos": [
+                {
+                    "repo_basename": Path(r["local_path"]).name,
+                    "odoo_version": r["odoo_version"],
+                    "module_paths": [],
+                }
+                for r in repos
+            ],
+        }
 
 
 class RepoStore:
@@ -1156,18 +1224,27 @@ class RepoStore:
             )
 
     def update_repo_status(
-        self, repo_id: int, status: str, error_msg: str | None = None
-    ) -> None:
+        self, repo_id: int, status: str, error_msg: str | None = None,
+        *, url: str | None = None, branch: str | None = None,
+    ) -> bool:
+        """Record how the latest index run of the repo ended.
+
+        *url*, *branch*: what the run indexed. When the row has been edited to
+        another one meanwhile nothing is written and the answer is False, as in
+        :meth:`update_repo_head_sha`: the run says nothing about the row as it is.
+        """
         with self._pool.checkout() as conn:
             rowcount = self._pool.execute(
                 conn,
                 "UPDATE repos SET status = %s, error_msg = %s, "
                 "last_indexed_at = CASE WHEN %s = 'indexed' THEN NOW() ELSE last_indexed_at END "
-                "WHERE id = %s",
-                (status, error_msg, status, repo_id),
+                "WHERE id = %s"
+                " AND url = COALESCE(%s, url) AND branch = COALESCE(%s, branch)",
+                (status, error_msg, status, repo_id, url, branch),
             )
-        if rowcount == 0:
+        if rowcount == 0 and self.get_repo_by_id(repo_id) is None:
             raise ValueError(f"repo id={repo_id} not found")
+        return rowcount > 0
 
     def get_repo_head_sha(self, repo_id: int) -> str | None:
         """Return head_sha for repo_id, or None if NULL or repo doesn't exist."""
@@ -1177,16 +1254,26 @@ class RepoStore:
             )
         return row["head_sha"] if row is not None else None
 
-    def update_repo_head_sha(self, repo_id: int, head_sha: str) -> None:
-        """Update head_sha and bump last_indexed_at."""
+    def update_repo_head_sha(
+        self, repo_id: int, head_sha: str,
+        *, url: str | None = None, branch: str | None = None,
+    ) -> bool:
+        """Record that the repo was indexed at *head_sha*, and bump last_indexed_at.
+
+        *url*, *branch*: what was indexed. When the row has been edited to another
+        one meanwhile nothing is written and the answer is False: head_sha stays
+        cleared (:meth:`update_repo`) for the index the edit asks for.
+        """
         with self._pool.checkout() as conn:
             rowcount = self._pool.execute(
                 conn,
-                "UPDATE repos SET head_sha = %s, last_indexed_at = NOW() WHERE id = %s",
-                (head_sha, repo_id),
+                "UPDATE repos SET head_sha = %s, last_indexed_at = NOW() WHERE id = %s"
+                " AND url = COALESCE(%s, url) AND branch = COALESCE(%s, branch)",
+                (head_sha, repo_id, url, branch),
             )
-        if rowcount == 0:
+        if rowcount == 0 and self.get_repo_by_id(repo_id) is None:
             raise ValueError(f"repo id={repo_id} not found")
+        return rowcount > 0
 
     def set_clone_status(
         self, repo_id: int, status: str, error_msg: str | None = None
@@ -1309,40 +1396,23 @@ class RepoStore:
             )
 
     def delete_profile(self, profile_id: int) -> dict:
-        """Delete profile by ID. PG CASCADE removes child repos automatically.
-
-        Computes the list of repos BEFORE delete so the caller can pass
-        (repo_basename, odoo_version) pairs to Neo4j + pgvector cleanup.
+        """Delete profile by ID. PG CASCADE removes its repos automatically.
 
         Returns dict with:
-            repos: list of {repo_basename, odoo_version, module_paths} for caller
-                   to pass to Neo4j + pgvector cleanup.
+            repos: list of {repo_basename, odoo_version, module_paths} of the
+                   deleted repos.
+
+        Raises ValueError when the profile does not exist, and
+        :class:`ProfileHasChildrenError` (nothing changed) when other profiles
+        inherit from it.
         """
-        with self._pool.checkout() as conn:
-            repo_rows = self._pool.fetch_all(
-                conn,
-                """
-                SELECT r.local_path, p.odoo_version
-                FROM repos r
-                JOIN profiles p ON r.profile_id = p.id
-                WHERE r.profile_id = %s
-                """,
-                (profile_id,),
-            )
-            repos = [
-                {
-                    "repo_basename": Path(r["local_path"]).name,
-                    "odoo_version": r["odoo_version"],
-                    "module_paths": [],
-                }
-                for r in repo_rows
-            ]
-            rowcount = self._pool.execute(
-                conn, "DELETE FROM profiles WHERE id = %s", (profile_id,)
-            )
-            if rowcount == 0:
-                raise ValueError(f"profile id={profile_id} not found")
-        return {"repos": repos}
+        with self.profile_deletion(profile_id) as deletion:
+            return deletion.delete()
+
+    def profile_deletion(self, profile_id: int) -> "ProfileDeletion":
+        """The deletion of one profile as a context manager, for a caller that
+        does irreversible work before the row goes; see :class:`ProfileDeletion`."""
+        return ProfileDeletion(self._pool, profile_id)
 
     def delete_repo(self, repo_id: int) -> dict:
         """Delete repo by ID. Returns {repo_basename, odoo_version} for Neo4j cleanup.
@@ -1396,14 +1466,18 @@ class RepoStore:
         clear_ssh_key: bool = False,
         local_path: str | None = None,
     ) -> list[str]:
-        """Update editable fields of a repo without touching head_sha.
+        """Update editable fields of a repo. The clone is not touched:
+        ``clone_ops.checkout_state`` sees that it is of another url, and the next
+        index run that it is at another branch.
 
-        head_sha is intentionally preserved — this is the whole point of PATCH
-        vs delete+recreate: the incremental indexer can still use the stored sha.
+        Another url or branch clears head_sha: the index holds other code than the
+        row names, until an index run of the new one has succeeded
+        (:meth:`update_repo_head_sha`), whatever happens in between. Any other edit
+        keeps it.
 
         local_path is server-managed (derived by default_clone_dir at creation).
         Callers MUST NOT pass user-supplied local_path values here; the parameter
-        is kept only for internal server use (e.g. clone_all short-circuit path).
+        is kept only for internal server use.
 
         Args:
             repo_id: ID of repo to update.
@@ -1481,6 +1555,9 @@ class RepoStore:
         if not set_parts:
             return []  # nothing to update — idempotent no-op
 
+        if (effective_url, effective_branch) != (existing["url"], existing["branch"]):
+            set_parts.append("head_sha = NULL")
+
         params.append(repo_id)
         sql = f"UPDATE repos SET {', '.join(set_parts)} WHERE id = %s"
 
@@ -1488,7 +1565,7 @@ class RepoStore:
         try:
             with self._pool.checkout() as conn:
                 if not url_changes:
-                    self._pool.execute(conn, sql, tuple(params))
+                    rowcount = self._pool.execute(conn, sql, tuple(params))
                 else:
                     # A new url is a new clone directory: check and UPDATE in
                     # one transaction, with the profile row locked as add_repo does.
@@ -1499,13 +1576,17 @@ class RepoStore:
                                 "SELECT name FROM profiles WHERE id = %s FOR NO KEY UPDATE",
                                 (profile_id,),
                             )
-                            (profile_name,) = cur.fetchone()
+                            profile_row = cur.fetchone()
+                            if profile_row is None:
+                                # Deleted, with its repos, while this waited.
+                                raise RepoNotFoundError(f"repo id={repo_id} not found")
+                            (profile_name,) = profile_row
                             _refuse_shared_clone_dir(
                                 cur, profile_id=profile_id, profile_name=profile_name,
                                 url=url, branch=effective_branch, repo_id=repo_id,
                                 directory=str(default_clone_dir(profile_name, url)),
                             )
-                        self._pool.execute(conn, sql, tuple(params))  # commits
+                        rowcount = self._pool.execute(conn, sql, tuple(params))  # commits
                     except BaseException:
                         conn.rollback()
                         raise
@@ -1520,6 +1601,8 @@ class RepoStore:
                 f"already exists under profile_id={profile_id} (concurrent write)"
             ) from e
 
+        if rowcount == 0:
+            raise RepoNotFoundError(f"repo id={repo_id} not found")
         return updated_fields
 
     def update_repo_local_path(self, repo_id: int, local_path: str) -> None:

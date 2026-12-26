@@ -11,6 +11,7 @@ Maintenance POSTs are answered by Playwright routes: the FastAPI server is a
 separate process, so a real POST would start a real backup, restore or index run.
 """
 import re
+from datetime import UTC
 
 import pytest
 from playwright.sync_api import expect
@@ -80,6 +81,27 @@ class TestJobsComeFirst:
 
         expect(page.get_by_test_id(f"job-status-{job_id}")).to_be_in_viewport()
         expect(page.get_by_test_id("active-job-id")).to_have_text(f"Job #{job_id}: Seed patterns")
+
+
+class TestAJobThatNeedsAttention:
+    def test_it_is_not_shown_as_a_success_and_says_what_to_look_at(
+        self, astro_server, clean_browser, page
+    ):
+        done = _insert_job(clean_browser, "clean_99", "done", age_days=1)
+        noted = _insert_job(clean_browser, "noted_99", "attention", age_days=0)
+        with clean_browser.cursor() as cur:
+            cur.execute("UPDATE indexer_jobs SET error_msg = %s WHERE id = %s",
+                        ("undecidable: 99.0: shared_mod", noted))
+        _open(page, astro_server)
+
+        badge = page.get_by_test_id(f"job-status-{noted}")
+        clean = page.get_by_test_id(f"job-status-{done}")
+        expect(badge).to_have_text("needs attention")
+        colour = "e => getComputedStyle(e).backgroundColor"
+        assert badge.evaluate(colour) != clean.evaluate(colour)
+        badge.click()
+        expect(page.get_by_test_id(f"job-error-{noted}")).to_have_text(
+            "undecidable: 99.0: shared_mod")
 
 
 class TestHealthStrip:
@@ -212,6 +234,8 @@ class TestMigrationsSection:
                 "SELECT migration_id, applied_at_utc FROM _yoyo_migration"
                 " ORDER BY applied_at_utc DESC, migration_id DESC LIMIT 1")
             latest, applied_at = cur.fetchone()
+        # Stored as naive UTC; the page shows the browser's (this machine's) zone.
+        applied_at = applied_at.replace(tzinfo=UTC).astimezone()
 
         _open(page, astro_server)
 

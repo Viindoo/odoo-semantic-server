@@ -201,7 +201,7 @@ def test_refresh_picks_up_upstream_advance(tmp_path):
         import src.indexer.pipeline as _pipeline
         stack.enter_context(patch.object(_pipeline, "repo_store", return_value=fake_store))
         stack.enter_context(
-            patch("src.git_utils.refresh_repo", side_effect=_fake_refresh)
+            patch("src.clone_ops.refresh_repo", side_effect=_fake_refresh)
         )
         # advisory lock -> no-op (no real pg); assert it was entered with repo id.
         lock_cm = MagicMock()
@@ -232,7 +232,8 @@ def test_refresh_picks_up_upstream_advance(tmp_path):
         f"got {counters['modules']}"
     )
     # The advisory lock was entered with the repo's id (Rule 4).
-    lock.assert_called_once_with(pg_conn, 7)
+    lock.assert_called_once()
+    assert lock.call_args.args == (pg_conn, 7)
     # head_sha advanced to the post-refresh HEAD (B), not left at A.
     fake_store.update_repo_head_sha.assert_called_once()
     advanced_to = fake_store.update_repo_head_sha.call_args.args[1]
@@ -253,10 +254,8 @@ def test_fetch_failure_is_non_fatal(tmp_path, caplog, exc):
     """refresh_repo raises a git failure -> refresh_before_scan logs WARNING and does
     NOT raise; _index_repo proceeds against the on-disk state.
 
-    NOTE: RuntimeError is deliberately NOT in this list. refresh_repo never raises
-    RuntimeError (it raises CalledProcessError/TimeoutExpired/FileNotFoundError), so
-    a RuntimeError inside the `with lock_cm:` block can ONLY be lock contention -
-    covered by test_lock_contention_is_info_not_warning_and_non_fatal.
+    A lock another worker holds is no fetch failure: see
+    test_a_repo_another_git_operation_holds_past_the_wait_is_not_indexed.
     """
     import contextlib
     import logging
@@ -278,7 +277,7 @@ def test_fetch_failure_is_non_fatal(tmp_path, caplog, exc):
     with contextlib.ExitStack() as stack:
         import src.indexer.pipeline as _pipeline
         stack.enter_context(patch.object(_pipeline, "repo_store", return_value=fake_store))
-        stack.enter_context(patch("src.git_utils.refresh_repo", side_effect=exc))
+        stack.enter_context(patch("src.clone_ops.refresh_repo", side_effect=exc))
         lock_cm = MagicMock()
         lock_cm.__enter__ = MagicMock(return_value=None)
         lock_cm.__exit__ = MagicMock(return_value=False)
@@ -295,19 +294,17 @@ def test_fetch_failure_is_non_fatal(tmp_path, caplog, exc):
 
 
 # ---------------------------------------------------------------------------
-# Rule 2b - BENIGN lock contention: logged at INFO (not WARNING), non-fatal
+# Rule 2b - a lock held past the wait: the repo is not indexed
 # ---------------------------------------------------------------------------
 
-def test_lock_contention_is_info_not_warning_and_non_fatal(tmp_path, caplog):
-    """A concurrent clone-all holding the per-repo lock makes _repo_git_lock raise
-    RuntimeError at acquisition (i.e. at `with lock_cm:` __enter__). That is EXPECTED
-    contention: it must be logged at INFO (never WARNING - operators must not be
-    alarmed), refresh_repo must NOT run, and indexing proceeds on-disk (non-fatal).
-    """
+def test_a_repo_another_git_operation_holds_past_the_wait_is_not_indexed(tmp_path):
+    """What is on disk is being rewritten by the lock's holder: neither fetched
+    nor indexed, and no head_sha is recorded for it."""
     import contextlib
-    import logging
 
+    from src.clone_ops import RepoGitLockBusy
     from src.indexer.pipeline import _index_repo
+    from src.indexer.pipeline_repo import RepoCheckoutUnavailable
 
     repo = _make_repo(tmp_path / "repo", branch="17.0")
     _add_module(repo, "mod_ondisk")
@@ -318,53 +315,32 @@ def test_lock_contention_is_info_not_warning_and_non_fatal(tmp_path, caplog):
         "url": "file://local", "branch": "17.0", "ssh_key_id": None,
     }
     fake_store = MagicMock()
-    fake_store.get_repo_head_sha.return_value = None  # first run -> full reindex
+    fake_store.get_repo_head_sha.return_value = None
     pg_conn = object()
 
     with contextlib.ExitStack() as stack:
         import src.indexer.pipeline as _pipeline
         stack.enter_context(patch.object(_pipeline, "repo_store", return_value=fake_store))
-        refresh = stack.enter_context(patch("src.git_utils.refresh_repo"))
-        # Real _repo_git_lock is a @contextmanager that raises RuntimeError INSIDE the
-        # body when the lock is already held -> the raise surfaces at __enter__, i.e.
-        # when the `with` statement is entered. Model that with a CM whose __enter__
-        # raises (NOT the factory call - the factory returns the CM fine).
+        refresh = stack.enter_context(patch("src.clone_ops.refresh_repo"))
+        # The lock raises when the ``with`` statement is entered.
         lock_cm = MagicMock()
-        lock_cm.__enter__ = MagicMock(
-            side_effect=RuntimeError("Git mutation already in progress for repo id=88")
-        )
+        lock_cm.__enter__ = MagicMock(side_effect=RepoGitLockBusy("held"))
         lock_cm.__exit__ = MagicMock(return_value=False)
         stack.enter_context(patch.object(_pipeline, "_repo_git_lock", return_value=lock_cm))
         registry = {"17.0": {"mod_ondisk": _module_info("mod_ondisk", str(repo / "mod_ondisk"))}}
         _install_inmemory_parsers(stack, registry)
 
-        with caplog.at_level(logging.INFO, logger="src.indexer.pipeline"):
-            counters = _index_repo(repo_row, writer, pg_conn=pg_conn, refresh=True)
+        with pytest.raises(RepoCheckoutUnavailable, match="still running after"):
+            _index_repo(repo_row, writer, pg_conn=pg_conn, refresh=True)
 
-    # Non-fatal: on-disk module still indexed; the fetch itself never ran.
-    assert counters["modules"] == 1
     refresh.assert_not_called()
-
-    # The contention line must be INFO, NOT WARNING.
-    contention_records = [
-        r for r in caplog.records
-        if "another git op in progress" in r.getMessage()
-    ]
-    assert contention_records, "contention must be logged (INFO) so operators see the skip"
-    assert all(r.levelno == logging.INFO for r in contention_records), (
-        "benign lock contention must log at INFO, never WARNING"
-    )
-    # And it must NOT be recorded on the alarming 'failed'/'unexpectedly' wording.
-    assert "fetch failed" not in caplog.text.lower(), (
-        "benign contention must not use the WARNING 'fetch failed' wording"
-    )
+    fake_store.update_repo_head_sha.assert_not_called()
 
 
 def test_key_resolution_runtimeerror_is_warning_not_contention(tmp_path, caplog):
-    """Finding #3 regression guard: a RuntimeError while RESOLVING the SSH key (e.g.
-    missing FERNET_KEY) must land on the WARNING path and must NOT be mislabeled as
-    benign lock contention (INFO). The key is resolved BEFORE the lock, so the
-    contention branch can never see this error. refresh_repo must NOT run.
+    """A RuntimeError while RESOLVING the SSH key (e.g. missing FERNET_KEY) must
+    land on the WARNING path and must NOT be mislabeled as lock contention (whose
+    exception is a RuntimeError too). refresh_repo must NOT run.
     """
     import contextlib
     import logging
@@ -380,7 +356,7 @@ def test_key_resolution_runtimeerror_is_warning_not_contention(tmp_path, caplog)
 
     with contextlib.ExitStack() as stack:
         import src.indexer.pipeline as _pipeline
-        refresh = stack.enter_context(patch("src.git_utils.refresh_repo"))
+        refresh = stack.enter_context(patch("src.clone_ops.refresh_repo"))
         lock = stack.enter_context(patch.object(_pipeline, "_repo_git_lock"))
         # resolve_ssh_key_pem raises RuntimeError (simulating FERNET/decrypt failure).
         stack.enter_context(
@@ -392,12 +368,9 @@ def test_key_resolution_runtimeerror_is_warning_not_contention(tmp_path, caplog)
         with caplog.at_level(logging.INFO, logger="src.indexer.pipeline"):
             refresh_before_scan(repo_row, pg_conn)  # must not raise
 
-    # Key error is a real failure -> WARNING wording, never the INFO contention line.
+    # Key error is a real failure -> WARNING wording.
     assert "fetch failed" in caplog.text.lower(), (
         "a key-resolution RuntimeError must land on the WARNING 'fetch failed' path"
-    )
-    assert "another git op in progress" not in caplog.text.lower(), (
-        "a key-resolution RuntimeError must NOT be mislabeled as benign contention"
     )
     # Never reach the lock or the fetch when key resolution failed.
     refresh.assert_not_called()
@@ -429,7 +402,7 @@ def test_no_fetch_does_not_call_refresh_repo(tmp_path):
     with contextlib.ExitStack() as stack:
         import src.indexer.pipeline as _pipeline
         stack.enter_context(patch.object(_pipeline, "repo_store", return_value=fake_store))
-        refresh = stack.enter_context(patch("src.git_utils.refresh_repo"))
+        refresh = stack.enter_context(patch("src.clone_ops.refresh_repo"))
         registry = {"17.0": {"mod_only": _module_info("mod_only", str(repo / "mod_only"))}}
         _install_inmemory_parsers(stack, registry)
 
@@ -462,7 +435,7 @@ def test_ssh_repo_decrypts_key_via_ssot_and_passes_to_refresh(tmp_path):
         resolve = stack.enter_context(
             patch("src.ssh_key_resolve.resolve_ssh_key_pem", return_value=b"PEM-BYTES")
         )
-        refresh = stack.enter_context(patch("src.git_utils.refresh_repo"))
+        refresh = stack.enter_context(patch("src.clone_ops.refresh_repo"))
         lock_cm = MagicMock()
         lock_cm.__enter__ = MagicMock(return_value=None)
         lock_cm.__exit__ = MagicMock(return_value=False)
@@ -473,7 +446,8 @@ def test_ssh_repo_decrypts_key_via_ssot_and_passes_to_refresh(tmp_path):
     resolve.assert_called_once_with(repo_row)
     refresh.assert_called_once()
     assert refresh.call_args.kwargs["private_key_pem"] == b"PEM-BYTES"
-    lock.assert_called_once_with(pg_conn, 42)
+    lock.assert_called_once()
+    assert lock.call_args.args == (pg_conn, 42)
 
 
 def test_https_repo_passes_none_key(tmp_path):
@@ -492,7 +466,7 @@ def test_https_repo_passes_none_key(tmp_path):
     with contextlib.ExitStack() as stack:
         # Let the REAL resolver run (https -> None, no auth_store/decrypt touched).
         auth = stack.enter_context(patch("src.db.pg.auth_store"))
-        refresh = stack.enter_context(patch("src.git_utils.refresh_repo"))
+        refresh = stack.enter_context(patch("src.clone_ops.refresh_repo"))
         # No pg_conn -> no advisory lock needed; the fetch still happens once.
         refresh_before_scan(repo_row, None)
 
@@ -521,7 +495,7 @@ def test_ssh_url_without_key_surfaces_warning_and_skips(tmp_path, caplog):
     with contextlib.ExitStack() as stack:
         import src.indexer.pipeline as _pipeline
         # Let the REAL resolver run: SSH url + no ssh_key_id -> SshKeyUnavailable.
-        refresh = stack.enter_context(patch("src.git_utils.refresh_repo"))
+        refresh = stack.enter_context(patch("src.clone_ops.refresh_repo"))
         lock = stack.enter_context(patch.object(_pipeline, "_repo_git_lock"))
         with caplog.at_level(logging.INFO, logger="src.indexer.pipeline"):
             refresh_before_scan(repo_row, pg_conn)  # must not raise
@@ -533,7 +507,6 @@ def test_ssh_url_without_key_surfaces_warning_and_skips(tmp_path, caplog):
     assert any("no ssh_key_id" in r.getMessage() for r in warn_records), (
         "SSH-url-without-key must be surfaced as a WARNING, not run keyless"
     )
-    assert "another git op in progress" not in caplog.text.lower()
 
 
 def test_missing_branch_skips_refresh(tmp_path):
@@ -547,7 +520,7 @@ def test_missing_branch_skips_refresh(tmp_path):
     repo_row = {"id": 1, "local_path": str(repo), "url": "x", "branch": None, "ssh_key_id": None}
 
     with contextlib.ExitStack() as stack:
-        refresh = stack.enter_context(patch("src.git_utils.refresh_repo"))
+        refresh = stack.enter_context(patch("src.clone_ops.refresh_repo"))
         refresh_before_scan(repo_row, None)
 
     refresh.assert_not_called()

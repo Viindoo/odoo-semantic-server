@@ -369,7 +369,7 @@ def _audit_repo(repo: dict, *, conn, store, writer: ReadOnlyWriter) -> tuple[dic
     entry = _new_repo_entry(repo)
     local_path = entry["local_path"]
     repo_path = Path(local_path)
-    state = clone_ops.checkout_state(local_path, repo.get("clone_status"))
+    state = clone_ops.checkout_state(repo)
     if state != clone_ops.CHECKOUT_PRESENT:
         entry["next_run"] = "not_cloned"
         next_run = (
@@ -378,6 +378,14 @@ def _audit_repo(repo: dict, *, conn, store, writer: ReadOnlyWriter) -> tuple[dic
         )
         entry["attention"].append(
             f"no checkout on disk: the next index run {next_run}; nothing of it is observed"
+        )
+        return entry, None
+    previous_branch = clone_ops.other_branch_on_disk(repo)
+    if previous_branch is not None:
+        entry["next_run"] = "not_cloned"
+        entry["attention"].append(
+            f"the checkout holds branch {previous_branch!r}: the next index run fetches "
+            f"{repo.get('branch')!r} first; nothing of it is observed"
         )
         return entry, None
 
@@ -599,8 +607,7 @@ def _audit_version(
     for r in store.repo_sync_state(version, conn=conn):
         if r["synced"] or r["repo_id"] in advanced:
             continue
-        local = r.get("local_path")
-        if not local or not Path(local).is_dir():
+        if not clone_ops.has_checkout(r):
             why = "no checkout"
         elif r.get("presence_head_sha") is None:
             why = "never synced"

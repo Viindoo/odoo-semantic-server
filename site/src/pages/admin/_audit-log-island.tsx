@@ -3,6 +3,7 @@
 // Handles: filter by action/actor, pagination.
 import { useState } from 'react';
 import { submitJson } from '../../lib/apiClient';
+import Time from '../../components/Time';
 
 type AuditEntry = {
   id: number;
@@ -186,7 +187,7 @@ export default function AuditLogIsland({ initialEntries, initialTotal }: Props) 
                   <tr key={entry.id} className="hover:bg-gray-50">
                     <td className="px-4 py-3 text-gray-500 font-mono text-xs">{entry.id}</td>
                     <td className="px-4 py-3 text-gray-500 text-xs whitespace-nowrap">
-                      {entry.ts ? entry.ts.slice(0, 19).replace('T', ' ') : '-'}
+                      <Time iso={entry.ts} precision="second" />
                     </td>
                     <td className="px-4 py-3 text-gray-700 font-mono text-xs">{entry.actor}</td>
                     <td className="px-4 py-3 text-gray-800 font-semibold text-xs">{entry.action}</td>

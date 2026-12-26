@@ -3,6 +3,7 @@
 // API Keys management page — SSR fetch from FastAPI W1
 // W-5 (M10B P0-ext): plan column + overrides modal + reactivate button.
 import AdminLayout from '../../layouts/AdminLayout.astro';
+import LocalTime from '../../components/LocalTime.astro';
 import { FASTAPI_BASE } from '../../lib/fastapi';
 import ApiKeysOverridesIsland from './_api-keys-overrides-island';
 
@@ -241,8 +242,8 @@ const nullOwnerCount = activeKeys.filter((k) => k.user_id === null).length;
                     </button>
                   </td>
                 )}
-                <td class="px-4 py-3 text-gray-500 text-xs">{key.created_at?.slice(0, 16).replace('T', ' ') ?? '—'}</td>
-                <td class="px-4 py-3 text-gray-500 text-xs">{key.last_used_at?.slice(0, 16).replace('T', ' ') ?? 'Never'}</td>
+                <td class="px-4 py-3 text-gray-500 text-xs"><LocalTime iso={key.created_at} /></td>
+                <td class="px-4 py-3 text-gray-500 text-xs"><LocalTime iso={key.last_used_at} empty="Never" /></td>
                 <td class="px-4 py-3 text-right">
                   <div class="flex items-center justify-end gap-2 flex-wrap">
                     {key.user_id === null && assignableUsers.length > 0 && (
@@ -315,7 +316,7 @@ const nullOwnerCount = activeKeys.filter((k) => k.user_id === null).length;
                     : <em class="text-slate-400">(system)</em>
                   }
                 </td>
-                <td class="px-4 py-3 text-gray-400 text-xs">{key.created_at?.slice(0, 16).replace('T', ' ') ?? '—'}</td>
+                <td class="px-4 py-3 text-gray-400 text-xs"><LocalTime iso={key.created_at} /></td>
                 <td class="px-4 py-3 text-right">
                   <button
                     data-testid={`reactivate-key-button-${key.id}`}

@@ -398,7 +398,7 @@ Polar customer portal (`billing.polar_portal_url` setting, default `https://pola
 the existing quota/rpm/seat_limit/display_name/is_public/metadata fields.
 
 **8 new `billing.*` settings** added to `src/settings_registry.py` (total billing settings: 11;
-total `SETTINGS_CATALOGUE` entries: 27 at time of P1 billing; 28 after PR #223 adds `support.helpdesk_url`; 29 after PR #225 adds `analytics.ga_measurement_id`):
+total `SETTINGS_CATALOGUE` entries: 27 at time of P1 billing; 28 after PR #223 adds `support.helpdesk_url`; 29 after PR #225 adds `analytics.ga_measurement_id`; 30 with `indexer.git_allowed_hosts`):
 `billing.free_plan_slug` (default `"free"`),
 `billing.unlimited_sentinel_slug` (default `"unlimited"`),
 `billing.team_plan_slug` (default `"team"`),

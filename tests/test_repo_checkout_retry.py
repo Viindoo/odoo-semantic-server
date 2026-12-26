@@ -16,18 +16,18 @@ remotes in ``tmp_path``, the ``repos`` writes recorded by a fake store):
   clone-directory lock, and its row ends ``cloned`` with the new path;
 * a checkout the operator chose is never replaced: a ``manual`` row
   registered by path whose directory is missing is reported, not cloned;
-  a clone directory holding another repo's origin (same URL slug) is never
-  refreshed or indexed for this repo;
+  a clone directory another row records is never refreshed or indexed for
+  this repo (``tests/test_checkout_identity.py`` has the other cases);
 * a clone that still fails is ONE warning line plus ``lifecycle_attention``
   and an ``unavailable_repos`` entry - never a traceback - and makes the CLI
   exit 3 (``OnFailure=`` mails the admins), while the other repos are indexed;
 * ``--no-fetch`` stays offline (no clone attempt); a ``cloned`` row whose
-  directory vanished is reported, not silently re-cloned; a clone another
-  worker is running right now is skipped quietly;
-* whether a row has a checkout, and whether OSM makes one, is read from the
-  disk (``clone_ops.checkout_state``): a path in the clones folder is OSM's
-  whatever the profile is called now or however the URL was edited, and what a
-  killed clone left there is not a checkout.
+  directory vanished is reported, not silently re-cloned; a git operation of
+  another worker that outlasts the run's wait is reported too;
+* whether a row has a checkout, and whether OSM makes one, has one answer
+  (``clone_ops.checkout_state``): a path in the clones folder is OSM's
+  whatever the profile is called now or however the URL was edited, and only
+  the clone the row itself finished there is a checkout.
 """
 from __future__ import annotations
 
@@ -39,6 +39,7 @@ import subprocess
 import sys
 import time
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -78,39 +79,56 @@ def _origin(tmp_path: Path, branch: str) -> Path:
 
 
 class _Repos:
-    """The ``repos`` writes the clone core makes (the cloner's lifecycle)."""
+    """The ``repos`` table as the clone core sees it: the rows :func:`_row` made,
+    and the writes of the cloner's lifecycle."""
+
+    current: _Repos
 
     def __init__(self) -> None:
+        self.rows: dict[int, dict] = {}
         self.clone_status: list[tuple[int, str, str | None]] = []
         self.local_path: dict[int, str] = {}
         self.status: list[tuple[int, str, str | None]] = []
 
+    def list_repos(self):
+        return [dict(r) for r in self.rows.values()]
+
+    def get_repo_by_id(self, repo_id):
+        return dict(self.rows[repo_id]) if repo_id in self.rows else None
+
+    def reset_repo_head_sha(self, repo_id):
+        self.rows[repo_id]["head_sha"] = None
+
     def set_clone_status(self, repo_id, status, error_msg=None):
         self.clone_status.append((repo_id, status, error_msg))
+        self.rows[repo_id]["clone_status"] = status
 
     def update_repo_local_path(self, repo_id, local_path):
         self.local_path[repo_id] = local_path
+        self.rows[repo_id]["local_path"] = local_path
 
-    def update_repo_status(self, repo_id, status, error_msg=None):
+    def update_repo_status(self, repo_id, status, error_msg=None, *, url=None, branch=None):
         self.status.append((repo_id, status, error_msg))
+        return True
 
 
 @pytest.fixture
-def env(tmp_path, monkeypatch):
+def env(tmp_path, monkeypatch, allow_git_hosts):
     """HOME in tmp_path (the clone directory is ``~/.local/share/...``), the
     fake ``repos`` store, and a per-repo lock that records who took it."""
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    repos = _Repos()
+    allow_git_hosts("localhost", "example.invalid", "127.0.0.1")
+    repos = _Repos.current = _Repos()
     monkeypatch.setattr("src.db.pg.repo_store", lambda: repos)
     locks: list[tuple[object, object]] = []
 
     @contextmanager
-    def lock(conn, repo_id):
+    def lock(conn, repo_id, *, wait_seconds):
         locks.append((conn, repo_id))
         yield
 
     @contextmanager
-    def dir_lock(conn, target_dir):
+    def dir_lock(conn, target_dir, *, wait_seconds):
         locks.append((conn, Path(target_dir)))
         yield
 
@@ -119,13 +137,18 @@ def env(tmp_path, monkeypatch):
     return repos, locks
 
 
-def _row(url: str, *, clone_status: str, repo_id: int = 388) -> dict:
-    return {
+def _row(
+    url: str, *, clone_status: str, repo_id: int = 388, local_path: Path | None = None,
+) -> dict:
+    """A registered repository: stored, and as the index run listed it."""
+    row = {
         "id": repo_id, "url": url, "branch": BRANCH, "ssh_key_id": None,
         "clone_status": clone_status,
-        "local_path": str(default_clone_dir(PROFILE, url)),
+        "local_path": str(local_path or default_clone_dir(PROFILE, url)),
         "odoo_version": BRANCH,
     }
+    _Repos.current.rows[repo_id] = dict(row)
+    return row
 
 
 @pytest.mark.parametrize("status", ["error", "pending", "manual"])
@@ -149,6 +172,24 @@ def test_a_repo_whose_clone_never_succeeded_is_cloned_by_the_next_run(
     )
 
 
+@pytest.mark.parametrize("branch,left", [(BRANCH, "cloned"), ("main", "error")])
+def test_the_row_says_how_the_clone_ended_before_the_lock_is_free(tmp_path, env, branch, left):
+    """A worker that was waiting for the lock reads the row next: 'pending' would
+    make it clone over the finished checkout."""
+    repos, _locks = env
+    repo = _row(f"file://{_origin(tmp_path, branch)}", clone_status="manual")
+    at_release: list[str] = []
+
+    @contextmanager
+    def lock(_what):
+        yield
+        at_release.append(repos.rows[388]["clone_status"])
+
+    clone_ops.ensure_checkout(repo, profile_name=PROFILE, lock=lock, dir_lock=lock)
+
+    assert at_release == [left, left]
+
+
 def test_a_branch_missing_on_the_remote_is_one_unavailable_report_with_the_cause(
     tmp_path, env,
 ):
@@ -161,7 +202,6 @@ def test_a_branch_missing_on_the_remote_is_one_unavailable_report_with_the_cause
         _ensure_repo_checkout(repo, object(), refresh=True, profile_name=PROFILE)
 
     exc = caught.value
-    assert not exc.busy
     assert exc.cause.startswith("clone failed:") and BRANCH in exc.cause
     assert isinstance(exc, FileNotFoundError)  # callers that caught it keep working
     final = repos.clone_status[-1]
@@ -191,20 +231,19 @@ def test_a_cloned_repo_whose_directory_vanished_is_reported_not_recloned(tmp_pat
     assert repos.clone_status == [] and locks == []
 
 
-def test_a_clone_another_worker_is_running_is_skipped_quietly(tmp_path, env, monkeypatch):
+def test_a_git_operation_that_outlasts_the_wait_is_reported(tmp_path, env, monkeypatch):
     repos, _locks = env
     url = f"file://{_origin(tmp_path, BRANCH)}"
     repo = _row(url, clone_status="pending")
 
     @contextmanager
-    def busy(conn, repo_id):
+    def busy(conn, repo_id, *, wait_seconds):
         raise clone_ops.RepoGitLockBusy(f"repo id={repo_id} locked")
         yield  # pragma: no cover
 
     monkeypatch.setattr(pipeline_mod, "_repo_git_lock", busy)
-    with pytest.raises(RepoCheckoutUnavailable) as caught:
+    with pytest.raises(RepoCheckoutUnavailable, match="still running after"):
         _ensure_repo_checkout(repo, object(), refresh=True, profile_name=PROFILE)
-    assert caught.value.busy
     assert repos.clone_status == [], "the lock holder owns the row; nothing is written"
 
 
@@ -217,22 +256,19 @@ def test_a_manual_repo_registered_by_path_is_reported_never_replaced_by_a_clone(
     repos, locks = env
     url = f"file://{_origin(tmp_path, BRANCH)}"
     operator_dir = tmp_path / "mnt" / "odoo_19.0"
-    repo = {**_row(url, clone_status="manual"), "local_path": str(operator_dir)}
+    repo = _row(url, clone_status="manual", local_path=operator_dir)
 
-    with pytest.raises(RepoCheckoutUnavailable, match="registered by hand") as caught:
+    with pytest.raises(RepoCheckoutUnavailable, match="registered by hand"):
         _ensure_repo_checkout(repo, object(), refresh=True, profile_name=PROFILE)
 
-    assert not caught.value.busy
     assert repos.clone_status == [] and repos.local_path == {} and locks == []
     assert not default_clone_dir(PROFILE, url).exists(), "nothing may be cloned"
     assert repo["local_path"] == str(operator_dir)
 
 
-def test_a_clone_directory_holding_another_repo_is_never_refreshed_for_this_one(
-    tmp_path, env,
-):
+def test_a_clone_directory_two_rows_record_stays_with_the_first(tmp_path, env):
     """Two repos whose URLs end in the same slug map to one clone directory:
-    the second must not 'refresh' the first one's checkout (wrong origin)."""
+    the second must neither refresh nor replace the first one's checkout."""
     repos, _locks = env
     first = tmp_path / "a"
     first.mkdir()
@@ -245,13 +281,13 @@ def test_a_clone_directory_holding_another_repo_is_never_refreshed_for_this_one(
     subprocess.run(["git", "clone", "-q", "-b", BRANCH, first_url, str(target)],
                    check=True, capture_output=True)
     first_head = _git(target, "rev-parse", "HEAD")
+    _row(first_url, clone_status="cloned", repo_id=388)
     repo = _row(second_url, clone_status="cloned", repo_id=389)
     assert repo["local_path"] == str(target), "registration recorded the shared directory"
 
     # Nightly: the directory exists, but it is the other repo's clone.
-    with pytest.raises(RepoCheckoutUnavailable, match="holds a clone of") as caught:
+    with pytest.raises(RepoCheckoutUnavailable, match=r"another repository \(id=388\)"):
         _ensure_repo_checkout(repo, object(), refresh=True, profile_name=PROFILE)
-    assert first_url in caught.value.cause and not caught.value.busy
 
     # Cloner core (Web UI clone / clone-all): refuses to refresh it for this repo.
     outcome = clone_ops.ensure_checkout(
@@ -259,7 +295,7 @@ def test_a_clone_directory_holding_another_repo_is_never_refreshed_for_this_one(
         lock=lambda _rid: contextlib.nullcontext(),
         dir_lock=lambda _d: contextlib.nullcontext(),
     )
-    assert not outcome.ok and "holds a clone of" in (outcome.error or "")
+    assert not outcome.ok and "another repository (id=388)" in (outcome.error or "")
     assert repos.clone_status[-1][1] == "error"
 
     assert _git(target, "config", "--get", "remote.origin.url") == first_url
@@ -285,20 +321,19 @@ def test_the_directory_lock_serializes_repos_that_share_a_clone_directory(tmp_pa
         default_clone_dir("other_profile", url_a))
 
 
-def test_a_held_directory_lock_skips_the_clone_quietly(tmp_path, env, monkeypatch):
+def test_a_directory_lock_held_past_the_wait_is_reported(tmp_path, env, monkeypatch):
     repos, _locks = env
     url = f"file://{_origin(tmp_path, BRANCH)}"
     repo = _row(url, clone_status="error")
 
     @contextmanager
-    def busy_dir(conn, target_dir):
+    def busy_dir(conn, target_dir, *, wait_seconds):
         raise clone_ops.RepoGitLockBusy(f"clone directory {target_dir} locked")
         yield  # pragma: no cover
 
     monkeypatch.setattr(pipeline_mod, "_checkout_dir_lock", busy_dir)
-    with pytest.raises(RepoCheckoutUnavailable) as caught:
+    with pytest.raises(RepoCheckoutUnavailable, match="still running after"):
         _ensure_repo_checkout(repo, object(), refresh=True, profile_name=PROFILE)
-    assert caught.value.busy
     assert repos.clone_status == [], "nothing is written while another repo's job runs"
     assert not Path(repo["local_path"]).exists()
 
@@ -307,7 +342,7 @@ def test_an_existing_checkout_is_left_to_the_pre_scan_refresh(tmp_path, env):
     repos, locks = env
     checkout = tmp_path / "checkout"
     checkout.mkdir()
-    repo = {**_row("file:///nowhere", clone_status="error"), "local_path": str(checkout)}
+    repo = _row("file:///nowhere", clone_status="error", local_path=checkout)
 
     _ensure_repo_checkout(repo, object(), refresh=True, profile_name=PROFILE)
     assert repo["local_path"] == str(checkout)
@@ -416,8 +451,8 @@ def test_the_cli_exits_3_and_names_the_unavailable_repo(capsys):
 def test_a_url_naming_no_clone_directory_is_recorded_as_an_error_not_cloned(env):
     """A row stored before the URL rule (or by hand) with such a url."""
     repos, locks = env
-    repo = {"id": 7, "url": "https://example.invalid/org/..", "branch": BRANCH,
-            "ssh_key_id": None}
+    repo = _row("https://example.invalid/org/..", clone_status="manual", repo_id=7,
+                local_path=default_clone_dir(PROFILE, "https://example.invalid/org/x"))
 
     outcome = clone_ops.ensure_checkout(
         repo, profile_name=PROFILE,
@@ -447,7 +482,7 @@ def test_a_never_cloned_repo_is_cloned_after_its_profile_or_url_changed(
     url = f"file://{_origin(tmp_path, BRANCH)}"
     stale_url = url if registered_under != PROFILE else "https://example.invalid/o/tpyo.git"
     stale = default_clone_dir(registered_under, stale_url)
-    repo = {**_row(url, clone_status="manual"), "local_path": str(stale)}
+    repo = _row(url, clone_status="manual", local_path=stale)
     assert stale != default_clone_dir(PROFILE, url)
 
     _ensure_repo_checkout(repo, object(), refresh=True, profile_name=PROFILE)
@@ -485,7 +520,7 @@ def test_what_a_killed_clone_left_is_cloned_again(tmp_path, env, status):
     target.parent.mkdir(parents=True)
     _kill_a_clone(url, target)
     assert [p.name for p in target.iterdir()] == [".git"], "precondition: a leftover"
-    assert clone_ops.checkout_state(repo["local_path"], status) == "missing"
+    assert clone_ops.checkout_state(repo) == "missing"
 
     _ensure_repo_checkout(repo, object(), refresh=True, profile_name=PROFILE)
 
@@ -493,24 +528,24 @@ def test_what_a_killed_clone_left_is_cloned_again(tmp_path, env, status):
     assert [s for _rid, s, _m in repos.clone_status] == ["pending", "cloned"]
 
 
-def test_a_directory_with_files_in_it_is_never_removed(env):
-    """A ``.git`` without a commit next to files is not a killed clone."""
-    repos, _locks = env
-    url = "https://example.invalid/o/kept.git"
-    target = default_clone_dir(PROFILE, url)
-    target.mkdir(parents=True)
-    subprocess.run(["git", "init", "-q", str(target)], check=True, capture_output=True)
-    (target / "notes.txt").write_text("mine")
+def test_a_directory_registered_by_path_is_never_removed(tmp_path, env):
+    """Even one that looks like the leftover of a killed clone."""
+    mine = tmp_path / "operator" / "kept"
+    mine.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(mine)], check=True, capture_output=True)
+    (mine / "notes.txt").write_text("mine")
+    url = f"file://{_origin(tmp_path, BRANCH)}"
+    repo = _row(url, clone_status="error", local_path=mine)
 
-    assert clone_ops.checkout_state(str(target), "error") == "present"
-    clone_ops.ensure_checkout(
-        {"id": 5, "url": url, "branch": BRANCH, "ssh_key_id": None},
-        profile_name=PROFILE,
+    assert clone_ops.checkout_state(repo) == "present"
+    outcome = clone_ops.ensure_checkout(  # python -m src.cloner --repo-id N
+        repo, profile_name=PROFILE,
         lock=lambda _rid: contextlib.nullcontext(),
         dir_lock=lambda _d: contextlib.nullcontext(),
     )
 
-    assert (target / "notes.txt").read_text() == "mine"
+    assert outcome.target_dir == default_clone_dir(PROFILE, url)
+    assert (mine / "notes.txt").read_text() == "mine"
 
 
 @pytest.mark.parametrize("where,status,expected", [
@@ -522,6 +557,15 @@ def test_a_directory_with_files_in_it_is_never_removed(env):
     ("managed", "cloned", "unavailable"),
     ("managed-empty", "manual", "missing"),
     ("managed-files", "cloned", "present"),
+    ("managed-files", "manual", "missing"),
+    ("managed-files", "pending", "missing"),
+    ("managed-files", "error", "missing"),
+    ("managed-empty", "cloned", "unavailable"),
+    # indexed from there before: the row's own, however its last attempt ended
+    ("managed-files", "manual+indexed", "present"),
+    ("managed-files", "pending+indexed", "present"),
+    ("managed-files", "error+indexed", "present"),
+    ("managed", "error+indexed", "missing"),
     ("by-path", "manual", "unavailable"),
     ("by-path", "error", "unavailable"),
     ("by-path", "cloned", "unavailable"),
@@ -543,7 +587,13 @@ def test_the_checkout_state_of_a_row(tmp_path, env, where, status, expected):
         path.mkdir(parents=True)
         subprocess.run(["git", "init", "-q", str(path)], check=True, capture_output=True)
 
-    assert clone_ops.checkout_state(str(path), status) == expected
+    status, _, indexed = status.partition("+")
+    row = {
+        "local_path": str(path), "clone_status": status,
+        "url": "https://example.invalid/o/state.git",
+        "last_indexed_at": datetime(2026, 1, 1, tzinfo=UTC) if indexed else None,
+    }
+    assert clone_ops.checkout_state(row) == expected
 
 
 # --- what a user reads after a failed clone: the reason and the log ------------
@@ -551,7 +601,7 @@ def test_the_checkout_state_of_a_row(tmp_path, env, where, status, expected):
 
 def _attempt(url: str, repo_id: int = 388) -> clone_ops.CloneOutcome:
     return clone_ops.ensure_checkout(
-        {"id": repo_id, "url": url, "branch": BRANCH, "ssh_key_id": None},
+        _row(url, clone_status="manual", repo_id=repo_id),
         profile_name=PROFILE,
         lock=lambda _rid: contextlib.nullcontext(),
         dir_lock=lambda _d: contextlib.nullcontext(),
@@ -635,11 +685,15 @@ def test_a_spawned_cloner_keeps_writing_its_own_log(tmp_path, logs):
     program = (
         "import contextlib, sys\n"
         "from unittest.mock import MagicMock, patch\n"
-        "from src import clone_ops\n"
+        "from src import clone_ops, settings\n"
+        "settings._cache[('indexer.git_allowed_hosts', None)] = (['localhost'], float('inf'))\n"
+        f"row = {{'id': 388, 'url': {url!r}, 'branch': {BRANCH!r}, 'ssh_key_id': None}}\n"
+        "store = MagicMock()\n"
+        "store.get_repo_by_id.return_value = row\n"
         "print('cloner started', file=sys.stderr, flush=True)\n"
-        "with patch('src.db.pg.repo_store', return_value=MagicMock()):\n"
+        "with patch('src.db.pg.repo_store', return_value=store):\n"
         "    clone_ops.ensure_checkout(\n"
-        f"        {{'id': 388, 'url': {url!r}, 'branch': {BRANCH!r}, 'ssh_key_id': None}},\n"
+        "        row,\n"
         f"        profile_name={PROFILE!r},\n"
         "        lock=lambda _r: contextlib.nullcontext(),\n"
         "        dir_lock=lambda _d: contextlib.nullcontext())\n"

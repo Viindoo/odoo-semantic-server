@@ -201,7 +201,8 @@ class TestMaxWorkers2OneRepo:
             result = index_profile(mock_pg_conn, profile_name="test", max_workers=2)
 
         assert result["modules"] == 5
-        mock_store.update_repo_status.assert_called_once_with(42, "indexed")
+        mock_store.update_repo_status.assert_called_once()
+        assert mock_store.update_repo_status.call_args.args == (42, "indexed")
 
 
 # ---------------------------------------------------------------------------
@@ -224,8 +225,9 @@ class TestMaxWorkers2PartialFailure:
                 raise RuntimeError("simulated failure on repo 10")
             return _fake_counters(3)
 
-        def fake_update_repo_status(repo_id, status, error_msg=None):
+        def fake_update_repo_status(repo_id, status, error_msg=None, **_indexed):
             update_calls.append((repo_id, status))
+            return True
 
         def fake_open_pg():
             m = MagicMock()

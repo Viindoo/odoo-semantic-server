@@ -244,12 +244,12 @@ class TestRefreshRepo:
 
         original_run = subprocess.run
 
-        def fake_run(cmd, env=None, check=True, timeout=600, stderr=None):
+        def fake_run(cmd, env=None, **kwargs):
             gsc = (env or {}).get("GIT_SSH_COMMAND", "")
             if gsc:
                 captured_gsc.append(gsc)
             # Actually run the git command (fetch/reset against local file://)
-            return original_run(cmd, env=env, check=check, timeout=timeout)
+            return original_run(cmd, env=env, **kwargs)
 
         with patch("src.git_utils.subprocess.run", side_effect=fake_run):
             refresh_repo(

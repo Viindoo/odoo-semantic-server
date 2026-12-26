@@ -12,7 +12,8 @@ import {
   type Checkout,
   type WorkspaceRepo,
 } from '../../lib/profileWorkspace';
-import { ActionMenu, Badge, LINK, Time, Wrapping, type Tone } from './ui';
+import { ActionMenu, Badge, LINK, Wrapping, type Tone } from './ui';
+import Time from '../Time';
 
 const CLONE: Record<Checkout | 'failed', { text: string; tone: Tone }> = {
   present: { text: 'cloned', tone: 'ok' },

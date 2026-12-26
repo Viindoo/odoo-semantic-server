@@ -76,7 +76,7 @@ TEST_VERSION = "99.0"               # data test, tránh đụng data thật
 - **Module lifecycle:** retirement chạy MỌI run qua ledger `module_presence` (scan = manifest git-tracked → `retire_pending` → `reconcile.reconcile_version` mỗi version xóa Module + cây con + embedding khi không repo nào còn ship; cổng G-A/G-B, exit 3 + `repos.lifecycle_attention`); `--full` chỉ để backfill property index-time, `--gc` là no-op deprecated, `--allow-mass-retire` KHÔNG bao giờ đặt trong timer; dry run `lifecycle-audit`. ADR-0056.
 - **Auto-reseed:** `_SeedMeta` sentinel lưu sha256 của `patterns.json` (skip re-embed khi unchanged; `--force` bypass). ADR-0007.
 - **Cross-profile parallel:** `--profile-workers N --max-workers M`, per-profile Postgres advisory lock. ADR-0006.
-- **SSH auto-clone:** `POST /profiles/{id}/clone-all` + `GET /repos/{id}/clone-status`; key qua `GIT_SSH_COMMAND` (NOT `-i`), `known_hosts` pre-pinned + `StrictHostKeyChecking=yes` (no TOFU), full clone, per-repo advisory lock, fetch+reset-hard refresh. ADR-0008 + ADR-0035.
+- **SSH auto-clone:** `POST /profiles/{id}/clone-all` + `GET /repos/{id}/clone-status`; key qua `GIT_SSH_COMMAND` (NOT `-i`), `known_hosts` pre-pinned + `StrictHostKeyChecking=yes` (no TOFU), full clone, per-repo advisory lock, fetch+reset-hard refresh. Có checkout hay không: chỉ hỏi `clone_ops.checkout_state` (thư mục tồn tại chưa phải là checkout); host git được phép: setting `indexer.git_allowed_hosts`. ADR-0008 + ADR-0035.
 
 ## Image versions (SSOT)
 

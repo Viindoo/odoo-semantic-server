@@ -17,14 +17,14 @@ keep working unchanged.
 
 ``_neo4j_creds`` lives in ``pipeline.py``; it is resolved through the parent
 module at call time via a deferred (cold-import-safe) ``from . import pipeline``.
-``repo_store`` / ``GraphDatabase`` / ``Path`` are not test-patched on the
+``repo_store`` / ``GraphDatabase`` are not test-patched on the
 ``pipeline`` namespace for these two functions, so they are ordinary imports here.
 """
 import logging
-from pathlib import Path
 
 from neo4j import GraphDatabase, NotificationMinimumSeverity
 
+from src.clone_ops import has_checkout
 from src.db.pg import repo_store
 
 # Log under the parent "src.indexer.pipeline" name (NOT __name__) so the
@@ -108,9 +108,9 @@ def reembed_stubs_for_profile(
             odoo_version: str = repo["odoo_version"]
             local_path: str = repo["local_path"]
 
-            if not Path(local_path).is_dir():
+            if not has_checkout(repo):
                 _logger.warning(
-                    "reembed_stubs_for_profile: local_path %r does not exist — skipping repo",
+                    "reembed_stubs_for_profile: no checkout at local_path %r - skipping repo",
                     local_path,
                 )
                 continue

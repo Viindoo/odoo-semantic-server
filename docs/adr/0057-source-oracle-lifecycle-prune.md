@@ -281,9 +281,8 @@ module was re-evaluated every run and exited 3 every night).
 Exit 3 is kept for failures that stop OSM reflecting code and that it cannot self-heal:
 G-A, `total_wipe` (P1), `manifest_unparseable`, `embedding_sweep:graph_unhealthy`,
 `undecidable`, reconcile errors, and a registered repo without a checkout the run could not
-clone (`unavailable_repos`, issue #383 item 2: the run now clones a repo whose
-`clone_status` is `pending` / `error`, or `manual` at the clone directory OSM manages,
-through the cloner's core, `src/clone_ops.py`, under the same per-repo lock and SSH key
+clone (`unavailable_repos`, issue #383 item 2: the run clones a repo whose
+`clone_ops.checkout_state` is `missing` (ADR-0008 D6) through the cloner's core, `src/clone_ops.py`, under the same per-repo lock and SSH key
 handling - see rules R1-R9 below for `manual` rows registered by path). Rule R6 adds
 three: the same repo's pre-scan fetch failing in two consecutive runs (`stale_repos`), the
 fetch failing for every repo of the run (at least two, `outages: fetch_outage`) and the
@@ -377,10 +376,10 @@ silent. Each rule below is protected by a behaviour test.
   `parser_gaps` / `unproven_drops` (`informational_findings`) but they do not set
   `has_findings` and never exit 4: kept data is not an alert.
 - **R7 - Clones never replace an operator's checkout.** The nightly retry clones a `manual`
-  row only when its `local_path` is the clone directory OSM manages (a Web UI registration);
+  row only when its `local_path` is in the clones folder OSM manages (a Web UI registration);
   a `manual` row registered by path whose directory is missing is reported unavailable. A
-  second lock keyed by the resolved clone directory serializes repos whose URLs share a slug,
-  and a clone directory holding another origin is never refreshed or indexed for a repo.
+  second lock keyed by the resolved clone directory serializes repos that map to one, and a
+  clone directory another row records is never refreshed, indexed or replaced (ADR-0008 D6).
 
 - **R8 - A moved module's old-copy files are judged, not kept for ever.** Every parser
   reads a module's files from under its own directory, so a file-keyed child (Stylesheet,

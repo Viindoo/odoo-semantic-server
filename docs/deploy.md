@@ -918,7 +918,7 @@ psql "$PG_DSN" -c "SELECT id, url, branch, lifecycle_attention_at, lifecycle_att
 | `total_wipe` (`total wipe: none of the N module(s) present before is in the scan; ...`) | mọi module của repo biến mất mà git không chứng minh: commit ledger phản ánh lần trước không phải tổ tiên của HEAD (force-push, đổi branch, clone sai repo), hoặc HEAD tree vẫn còn manifest (scan / checkout hỏng), hoặc git không đọc được tree | kiểm checkout: `git -C <local_path> log --oneline -3`, `git merge-base --is-ancestor <presence_head_sha> HEAD`, url/branch đã đăng ký. Sửa checkout (hoặc đăng ký lại đúng repo); lượt chạy kế tự quyết. Một total wipe là commit thật trên branch được retire không cần cờ |
 | `embedding_sweep:graph_unhealthy` (`embedding sweep at <v>: N orphan embedding group(s) ... kept: K module(s) present in the ledger have no graph node (...)`; stderr thêm dòng `embedding_orphans_held: <v>: ...`) | graph mất Module node của module mà ledger còn `present` (profile đã sync), nên không phân biệt được orphan với module sống | ghi lại các module đó: chạy `index-repo --profile <p> --full` với `<p>` là profile mà attention/stderr nêu (profile ship module bị mất node; lượt đó cũng reconcile version). Lượt kế tiếp xét orphan bằng git |
 | `entity_prune:<module>@<v>` | không còn được tạo (ADR-0057 phase 2): entity prune của module một repo ship VÀ shared-module prune xóa cái git chứng minh đã mất (graph + embedding, không ngưỡng); cái source của một owner còn định nghĩa được giữ, ghi vào Module node + finding `parser_gaps` của `lifecycle-audit`, exit 0 - việc cần làm là sửa parser, không phải duyệt | - |
-| `unavailable_repos: repo id=<id> (<url>): ...` (attention `checkout unavailable: ...`) | repo đăng ký không có checkout và lượt chạy không clone được (vd branch chưa tồn tại trên remote, SSH key sai); hoặc `clone_status` là `cloned` nhưng thư mục đã mất; hoặc `manual` với `local_path` do người đăng ký trỏ tới (vd `apply-preset --base-dir`, không phải thư mục clone OSM quản lý) mà thư mục không có - hai trường hợp này không tự clone lại (disk chưa mount không bị thay bằng clone mới); hoặc thư mục clone OSM quản lý đang chứa clone của origin KHÁC (hai repo cùng slug URL trong một profile) | sửa nguyên nhân trong dòng (tạo branch, sửa key / url) - lượt chạy kế tự clone lại (`clone_status` pending / error, hoặc manual tại thư mục clone OSM quản lý); thư mục `cloned` / `manual` bị mất: kiểm disk / mount rồi clone lại từ Web UI, hoặc gỡ đăng ký repo; trùng slug: đăng ký một trong hai repo ở profile khác hoặc xóa thư mục cũ |
+| `unavailable_repos: repo id=<id> (<url>): ...` (attention `checkout unavailable: ...`) | repo đăng ký không có checkout và lượt chạy không clone được (vd branch chưa tồn tại trên remote, SSH key sai); hoặc `clone_status` là `cloned` nhưng thư mục đã mất; hoặc `manual` với `local_path` do người đăng ký trỏ tới (vd `apply-preset --base-dir`, không phải thư mục clone OSM quản lý) mà thư mục không có - hai trường hợp này không tự clone lại (disk chưa mount không bị thay bằng clone mới); hoặc thư mục clone là checkout của repo khác (`clone directory ... is the checkout of another repository (id=N)`: profile của repo kia đã đổi tên, profile mới dùng lại tên cũ); hoặc host của URL không nằm trong setting `indexer.git_allowed_hosts`; hoặc branch vừa sửa chưa fetch được (`the checkout holds branch 'A', not 'B'`: code của branch cũ không được index thay); hoặc một thao tác git khác trên repo vẫn chạy sau khi lượt chạy đã chờ hết `indexer.git_clone_timeout_seconds` | sửa nguyên nhân trong dòng (tạo branch, sửa key / url / setting) - lượt chạy kế tự clone hoặc fetch lại; thư mục là của repo khác: đăng ký repo mới ở profile tên khác; thao tác git khác còn chạy: lượt kế tự thử lại; thư mục `cloned` / `manual` bị mất: kiểm disk / mount rồi clone lại bằng `python -m src.cloner --repo-id <id>`, hoặc gỡ đăng ký repo |
 | `stale_repos: repo id=<id> (<url>): <cause>` (attention `pre-scan fetch failed in two consecutive runs (...)`) | `git fetch` của repo lỗi hai lượt liên tiếp (key bị thu hồi, host / repo không còn, DNS): OSM index trạng thái fetch cuối và không còn theo branch remote | sửa nguyên nhân trong dòng (key, url, mạng); lượt chạy kế fetch được thì tự hết |
 | `outages: fetch_outage: the pre-scan fetch failed for all N repos ...` | fetch lỗi cho mọi repo của lượt chạy (ít nhất hai): sự cố DNS / mạng hoặc credential dùng chung | kiểm DNS / mạng / key từ máy chủ (`git -C <local_path> fetch origin` bằng user odoo-semantic); dữ liệu không cần sửa, lượt kế tự fetch |
 | `outages: embedder_down: the embedder returned no vector for any of the N chunk(s) ...` | embedder down cả lượt: graph đã ghi, embedding thì không (row cũ được giữ). Ngoại lệ duy nhất: lượt "đêm yên" (mọi chunk gửi đi đều thuộc module chỉ được ghi lại để thử lại, tối đa một batch `EMBEDDER_MAX_BATCH`) hỏi thử embedder một lần cuối lượt; nếu embedder trả lời thì lượt đó không báo outage (chunk bị từ chối được ghi theo module và thử lại lượt sau). Mọi lượt khác gửi chunk mà không nhận vector nào đều là outage, dù embedder có trả lời một text ngắn | khởi động lại embedder (`EMBEDDER_URL`), rồi chạy lại `index-repo --profile <p> --full` cho profile đã ghi lượt đó (hoặc chờ lượt kế re-parse module) |
@@ -928,9 +928,9 @@ psql "$PG_DSN" -c "SELECT id, url, branch, lifecycle_attention_at, lifecycle_att
 
 **Exit 1 (một repo hoặc profile index lỗi)** vượt exit 3: các repo còn lại vẫn được index và
 reconcile, các dòng `Lifecycle needs attention (exit 1):` (nếu có) là kết quả vòng đời của chúng,
-xử lý như exit 3. Repo đăng ký mà không có checkout KHÔNG còn là exit 1 (issue #383 item 2): nếu
-clone chưa từng thành công (`clone_status` pending / error, hoặc manual tại thư mục clone OSM quản
-lý) lượt chạy clone nó một lần
+xử lý như exit 3. Repo đăng ký mà không có checkout không phải exit 1 (issue #383 item 2): nếu
+nó thuộc thư mục clone OSM quản lý và chưa clone xong lần nào, hoặc URL đã được sửa sau lần clone
+trước, lượt chạy clone nó một lần
 (cùng advisory lock, SSH key, `known_hosts` như cloner) rồi index; nếu vẫn lỗi thì một dòng
 WARNING, `unavailable_repos` + `lifecycle_attention`, exit 3, không traceback. Cho tới khi có
 checkout, repo đó vẫn giữ orphan của profile nó cùng children module-less của cả version (an toàn).
@@ -987,6 +987,17 @@ sau `lock_timeout` 5 s nếu có holder idle-in-transaction: chạy lại cùng 
 migrate vẫn chạy như cũ (clear needs_rewrite theo tên, không ghi pending) kèm một WARNING
 `apply migration 0007` mỗi lượt repo. Rollback: `0007_module_presence_needs_rewrite_at.rollback.sql` (yoyo
 rollback) - code vẫn chạy, chỉ mất thời điểm của các flag hiện có và các entry pending.
+
+**Migration 0009 (mọi mốc thời gian có múi giờ) và 0010 (`indexer_jobs.status = 'attention'`):**
+áp dụng bằng `python -m src.db.migrate` trước khi restart service, ngoài khung backup / reindex.
+0009 đổi chín cột `TIMESTAMP` của `api_keys`, `profiles`, `repos`, `ssh_key_pairs`, `usage_log`,
+`webui_users`, `embeddings` sang `TIMESTAMPTZ`; giá trị cũ được đọc theo TimeZone mặc định của
+server PostgreSQL (múi giờ mà `NOW()` đã ghi), nên không đặt `PGTZ` cho lệnh migrate. Với server
+UTC (mặc định của image) không bảng nào bị ghi lại, chỉ index `idx_usage_log_called_at` được dựng
+lại; với server ở múi giờ khác PostgreSQL ghi lại toàn bộ các bảng, kể cả `embeddings` và index
+vector của nó (kiểm bằng `SHOW timezone`). Cả hai bỏ cuộc sau `lock_timeout` 5 s nếu có holder
+idle-in-transaction: chạy lại cùng lệnh. Code chạy trước khi có 0010 không ghi được trạng thái
+`attention` (một WARNING trong log của job, job đó sau thành `error`).
 
 **Env của vòng đời** (default + lý do: [`docs/operations/timeouts.md`](operations/timeouts.md)
 mục "Module lifecycle ledger"): `RETIRE_LOCK_WAIT_SECONDS` (900s, chờ lock `retire:<v>`),
@@ -1523,7 +1534,12 @@ sudo journalctl -u odoo-semantic-mcp -n 50 | grep -iE "neo4j|postgres|error"
 | Thành phần | Lệnh xem log |
 |------------|-------------|
 | MCP server | `sudo journalctl -u odoo-semantic-mcp -f` |
-| Indexer (cron) | `tail -f /var/log/odoo-semantic-reindex.log` |
+| Web UI (FastAPI) | `sudo journalctl -u odoo-semantic-webui -f` |
+| Astro frontend | `sudo journalctl -u odoo-semantic-astro -f` |
+| Reindex (nightly) | `sudo tail -f /var/log/odoo-semantic/odoo-semantic-reindex.log` |
+| Lifecycle audit | `sudo tail -f /var/log/odoo-semantic/odoo-semantic-lifecycle-audit.log` |
+| Backup (nightly) | `sudo journalctl -u odoo-semantic-backup -n 50` |
+| Alert hook | `sudo journalctl -u 'osm-alert@*' -n 50` |
 | TTL cleanup (nightly) | `sudo journalctl -u osm-ttl-cleanup -n 50` |
 | Neo4j | `docker compose logs -f neo4j` |
 | PostgreSQL | `docker compose logs -f postgres` |
@@ -1566,7 +1582,7 @@ Trước khi expose public internet:
 - [ ] Auth option đã chọn (IP allowlist / Basic Auth / X-API-Key)
 - [ ] Service user `odoo-semantic` là non-login (`shell=/usr/sbin/nologin`)
 - [ ] Backup đã được test (restore thử ít nhất 1 lần — xem `docs/deploy/disaster-recovery.md`)
-- [ ] Logrotate đã cài cho `/var/log/odoo-semantic-reindex.log` (xem §Log Rotation)
+- [ ] Logrotate đã cài cho `/var/log/odoo-semantic/*.log` (xem §Log Rotation)
 - [ ] Web UI session-auth enabled — first admin created via `create-webui-user`, verify unauth GET /repos → 302 /login (xem ADR-0011 + §3.5b)
 - [ ] **`osm-ttl-cleanup.timer` enabled** — nightly cleanup của `login_attempts`, `email_verifications`, `active_sessions`, `admin_audit_log` (xem §3.6b); verify: `systemctl is-enabled osm-ttl-cleanup.timer` → `enabled`
 
@@ -1746,8 +1762,11 @@ repository.
    `python -m src.indexer <subcommand> ... [--verbose] --job-id N`
    (`--verbose` khi subcommand có khai báo cờ này, để log ghi từng bước).
 2. Tiến trình con báo `running` + `pid` + `started_at` + định danh tiến trình của
-   nó, rồi báo `done` hoặc `error` (+ `error_msg`, tối đa 1000 ký tự) kèm
-   `finished_at`.
+   nó, rồi báo kèm `finished_at`: `done`; `attention` (lượt chạy đã xong và ghi dữ liệu
+   nhưng còn việc cần người vận hành, tức CLI thoát 3; `error_msg` liệt kê
+   đúng những gì cần xem, tối đa 4000 ký tự); hoặc `error` (`error_msg` là lỗi, tối đa
+   1000 ký tự). Trang admin hiển thị `attention` là "needs attention"; thành viên
+   tenant thấy một câu cố định thay cho danh sách.
 3. Job có tiến trình đã mất (pid chết hoặc bị dùng lại, chưa từng khởi động trong
    `INDEXER_JOB_QUEUED_TTL_SECONDS`) bị đánh dấu `error` kèm lý do
    (`job_registry.job_staleness`) khi Web UI khởi động và trước mỗi lần Web UI đọc
@@ -1760,9 +1779,10 @@ repository.
 nguyên văn. Mở một job để xem lỗi và log của nó; log của job đang chạy tự làm mới mỗi
 5 giây. `GET /api/jobs/{id}/status` trả về, chỉ cho admin, trường `log`:
 `{"path", "tail", "truncated"}` (32 KiB cuối, chỉ gồm dòng trọn vẹn). Các lượt chạy
-khởi động từ CLI hay timer `odoo-semantic-reindex` không phải job: output của chúng
-nằm trong journal (`journalctl -u odoo-semantic-reindex`) và kết quả theo từng
-repository nằm ở cột Index status.
+khởi động từ CLI hay timer `odoo-semantic-reindex` không phải job: lượt CLI in ra
+terminal của nó, unit reindex ghi vào
+`/var/log/odoo-semantic/odoo-semantic-reindex.log` (`StandardOutput=append:`, không vào
+journal), và kết quả theo từng repository nằm ở cột Index status.
 
 **Log của job, của clone và của backup.** Mỗi job Web UI ghi stdout + stderr vào
 `$INDEXER_JOB_LOG_DIR/osm-job-<id>.log`; mỗi lượt clone hoặc fetch một repository ghi vào
@@ -1959,14 +1979,14 @@ See also ADR-0027 §4.
 
 ## 14. Log Rotation
 
-Cron job `§3.6` ghi vào `/var/log/odoo-semantic-reindex.log` — không giới hạn kích thước mặc định. Cài logrotate để tránh file phình to:
+Unit reindex và lifecycle-audit (§3.6) ghi vào `/var/log/odoo-semantic/*.log` - không giới hạn kích thước mặc định. Cài logrotate để tránh file phình to:
 
 ```bash
 sudo cp /opt/odoo-semantic-mcp/docs/deploy/logrotate.d/odoo-semantic \
         /etc/logrotate.d/odoo-semantic
 ```
 
-File `docs/deploy/logrotate.d/odoo-semantic` đã có sẵn trong repo với config: weekly, 4 tuần lưu, compress, missingok, notifempty. Log file mới được tạo với quyền `640` owner `odoo-semantic:odoo-semantic`.
+File `docs/deploy/logrotate.d/odoo-semantic` đã có sẵn trong repo cho `/var/log/odoo-semantic/*.log` và `/var/backups/odoo-semantic/*.log`: daily, giữ 14 bản, copytruncate (unit đang chạy giữ file mở), compress, delaycompress, missingok, notifempty.
 
 Verify logrotate hoạt động:
 
@@ -1995,7 +2015,7 @@ Web UI can auto-clone private Odoo repos via SSH instead of requiring manual `gi
    - Click "Generate new keypair" or "Import existing"
    - Save private key (encrypted via FERNET_KEY)
 
-3. **Register repo with SSH URL:**
+3. **Register repo with SSH URL** (on an allowed git host, see below)**:**
    - Admin: go to "Repositories" section
    - Click "Add repository"
    - **URL:** `git@github.com:org/repo.git` or `ssh://git@host/path/repo.git`
@@ -2027,6 +2047,33 @@ cat ~/.local/share/odoo-semantic-mcp/known_hosts
 ```
 
 **Design:** project-local (not system `~/.ssh/known_hosts`) ensures multi-tenant safety and no conflicts with user's personal SSH setup (per ADR-0008 D4).
+
+### Allowed git hosts
+
+OSM clones and fetches only from the hosts of the setting `indexer.git_allowed_hosts`
+(Admin > Settings > indexer; default `github.com`, `gitlab.com`, `bitbucket.org`). Any other URL
+is refused when it is registered or edited in the Web UI, and never cloned or fetched when it
+was stored some other way. For a self-hosted forge, add its host name there; for SSH also pin its
+host key (reindex runbook, MED-2). `localhost` allows `file://` URLs. Checkouts registered by path
+(`apply-preset`) are not concerned. git follows no HTTP redirect: register the URL a redirect
+leads to (GitLab: with `.git`; a renamed repository: its new URL). Rationale: ADR-0035 D7.
+
+### Editing a repository's URL or branch
+
+The next index run brings the checkout to it; nothing is done by hand on the server.
+
+- **URL:** the repository is cloned anew at `<clones>/<profile>/<name in the URL>`. The new clone is
+  made next to that directory and takes its place when it is complete; only then is the old content
+  deleted. The disk must hold both copies of that repository meanwhile. A clone that fails changes
+  nothing on disk, and undoing the edit brings the old checkout back into use. A clone directory the
+  repository had under another name is deleted too, once the new one is in place, unless another
+  repository records it.
+- **Branch:** fetched into the existing clone.
+- Until the new URL or branch can be cloned or fetched, the repository is listed under
+  `unavailable_repos` and its previous index stays. The first index of it is a full one.
+
+`<clones>/<profile>/<id>:cloning` is a clone being made. One left by a killed process is deleted by the
+repository's next clone or fetch.
 
 ### Full Clone (No `--depth=1`)
 

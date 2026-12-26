@@ -143,14 +143,16 @@ def refresh_before_scan(repo: dict, pg_conn: object | None = None) -> str | None
     the real remote tip so the existing incremental diff (and force-push /
     is_ancestor handling) compose naturally on top of it.
 
-    Reuses ``src.git_utils.refresh_repo`` (ADR-0035 SSH hardening: GIT_SSH_COMMAND,
-    pinned known_hosts, StrictHostKeyChecking=yes, per-call 0o600 tempfile key) -
-    no git/SSH logic is re-implemented here.
+    Reuses ``src.clone_ops.fetch_checkout`` (the rule on git hosts, a branch change
+    in place, ADR-0035 SSH hardening) - no git/SSH logic is re-implemented here.
 
     Serialization: the mutating fetch/reset runs UNDER the per-repo Postgres
     advisory lock ``_repo_git_lock(pg_conn, repo_id)`` - the SAME lock the on-demand
     cloner uses (ADR-0035 D2) - so a scheduled fetch and a concurrent ``clone-all``
-    for the same repo serialize instead of racing on ``.git/index.lock``. The lock
+    for the same repo serialize instead of racing on ``.git/index.lock``. When
+    another worker holds it, the run waits as long as one git operation may take
+    (:func:`_git_lock_wait_seconds`); still held then, the repo is not indexed
+    (:class:`RepoCheckoutUnavailable`): what is on disk is being rewritten. The lock
     is skipped only when ``pg_conn`` is None; only non-DB / unit-test callers hit
     that path - all production callers (cron, web routes) pass a pg connection, so
     the lock is always held in production.
@@ -162,30 +164,19 @@ def refresh_before_scan(repo: dict, pg_conn: object | None = None) -> str | None
     index on-disk) rather than running a doomed keyless SSH fetch that would just
     fail auth and leave the clone stale forever. Decrypt / DB errors (e.g. missing
     FERNET_KEY) propagate out of the helper and land on the WARNING fail-safe path
-    below - they are resolved BEFORE the lock, so they can NEVER be misread as
-    benign lock contention.
+    below.
 
     FAIL-SAFE: any git/SSH/network error (``CalledProcessError``,
     ``TimeoutExpired``, ``FileNotFoundError``, or any other unexpected error) is
     caught, logged as a WARNING, and swallowed - the caller then indexes whatever is
     on disk. Network reachability must NEVER become a hard dependency of the nightly
     job: a fetch failure must not abort the profile's reindex. It is RETURNED
-    though (one line, None on success, on benign lock contention, and when
-    nothing failed): a fetch that keeps failing means OSM no longer reflects
-    the remote branch, so ``_index_repo`` records it in
+    though (one line, None when nothing failed): a fetch that keeps failing means
+    OSM no longer reflects the remote branch, so ``_index_repo`` records it in
     ``repos.lifecycle_attention`` and the run summary, and the run exits 3 when
     the same repo's fetch failed in two consecutive runs or every fetch of the
     run failed (``pipeline._finish_lifecycle``). One failure that heals by the
     next run stays a WARNING.
-
-    Benign lock contention: if a concurrent ``clone-all`` already holds the per-repo
-    advisory lock, ``_repo_git_lock`` raises ``RuntimeError`` at acquisition. That is
-    an EXPECTED, non-error case (the other worker is refreshing the same repo), so it
-    is logged at INFO - NOT WARNING - and indexing proceeds on the on-disk state.
-    Because the key is resolved BEFORE the lock and ``refresh_repo`` never raises
-    ``RuntimeError`` (it raises CalledProcessError/TimeoutExpired/FileNotFoundError),
-    the ONLY RuntimeError reachable inside the ``with`` block is the lock acquisition
-    -> the RuntimeError branch below unambiguously means contention.
 
     Self-healing note: a partial refresh (fetch OK but reset fails) needs no special
     handling - ``refresh_repo`` re-runs the reset after every fetch, so the next run
@@ -196,8 +187,13 @@ def refresh_before_scan(repo: dict, pg_conn: object | None = None) -> str | None
     # none of them src.web_ui) so this indexer-layer module honours the one-way
     # pipeline rule (src/indexer must not import src.web_ui). Deferred imports keep
     # module load cheap + avoid pulling crypto/DB deps when refresh is off.
-    from src.clone_ops import failure_reason, record_attempt
-    from src.git_utils import refresh_repo
+    from src.clone_ops import (
+        CheckoutRefused,
+        RepoGitLockBusy,
+        failure_reason,
+        fetch_checkout,
+        record_attempt,
+    )
     from src.indexer import pipeline as _pipeline
     from src.ssh_key_resolve import SshKeyUnavailable, resolve_ssh_key_pem
 
@@ -212,8 +208,6 @@ def refresh_before_scan(repo: dict, pg_conn: object | None = None) -> str | None
         )
         return "no branch recorded"
 
-    # Resolve the SSH key BEFORE acquiring the lock. This keeps the ONLY RuntimeError
-    # that can fire inside the `with` block below the lock-acquisition one (contention).
     try:
         private_key_pem: bytes | None = resolve_ssh_key_pem(repo)
     except SshKeyUnavailable as exc:
@@ -227,7 +221,7 @@ def refresh_before_scan(repo: dict, pg_conn: object | None = None) -> str | None
         return str(exc)
     except Exception as exc:  # noqa: BLE001 - decrypt/DB error (e.g. FERNET_KEY absent)
         # A genuine config/crypto failure resolving the key. Non-fatal for the
-        # nightly job, but a real error -> WARNING (not the INFO contention line).
+        # nightly job, but a real error -> WARNING.
         _logger.warning(
             "Repo %s: pre-scan fetch failed resolving SSH key (%s: %s) - "
             "indexing on-disk state instead",
@@ -240,34 +234,26 @@ def refresh_before_scan(repo: dict, pg_conn: object | None = None) -> str | None
     # ADR-0035 D2: serialize the mutating fetch/reset behind the per-repo advisory
     # lock (same lock id the cloner uses) so a scheduled fetch and an on-demand
     # clone-all for the same repo never race on .git/index.lock. nullcontext keeps
-    # ONE refresh_repo call site for both the locked (pg_conn) and unlocked paths.
+    # ONE fetch call site for both the locked (pg_conn) and unlocked paths.
+    wait = _git_lock_wait_seconds() if pg_conn is not None else 0
     lock_cm = (
-        _pipeline._repo_git_lock(pg_conn, repo["id"])
+        _pipeline._repo_git_lock(pg_conn, repo["id"], wait_seconds=wait)
         if pg_conn is not None
         else contextlib.nullcontext()
     )
     try:
         with lock_cm:
-            refresh_repo(local_path, branch, private_key_pem=private_key_pem)
-    except RuntimeError:
-        # _repo_git_lock raises RuntimeError ONLY at acquisition (contention);
-        # refresh_repo raises CalledProcessError/TimeoutExpired/FileNotFoundError,
-        # never RuntimeError. So a RuntimeError here == a concurrent clone-all holds
-        # the lock. Benign, EXPECTED - INFO (not WARNING) so operators are not
-        # alarmed; index the on-disk state.
-        _logger.info(
-            "Repo %s: another git op in progress for repo %s, skipping pre-scan "
-            "fetch; indexing on-disk state",
-            url, repo.get("id"),
-        )
-        return None
+            fetch_checkout(repo, private_key_pem=private_key_pem)
+    except RepoGitLockBusy as exc:
+        raise RepoCheckoutUnavailable(repo, _still_busy(wait)) from exc
     except (
         subprocess.CalledProcessError,
         subprocess.TimeoutExpired,
         FileNotFoundError,
+        CheckoutRefused,
     ) as exc:
-        # Expected git failures: network blip, revoked/rejected key, unreachable
-        # host, missing/damaged clone. Non-fatal - index on-disk state.
+        # Expected failures: network blip, revoked/rejected key, unreachable or
+        # refused host, missing/damaged clone. Non-fatal - index on-disk state.
         _logger.warning(
             "Repo %s: pre-scan fetch failed (%s: %s) - indexing on-disk state instead",
             url, type(exc).__name__, exc,
@@ -291,6 +277,21 @@ def refresh_before_scan(repo: dict, pg_conn: object | None = None) -> str | None
     )
     record_attempt(repo, "git fetch")
     return None
+
+
+def _git_lock_wait_seconds() -> int:
+    """How long an index run waits for another git operation on a repo: the
+    longest one git command may run (``indexer.git_clone_timeout_seconds``)."""
+    from src.git_utils import _resolved_clone_timeout
+
+    return _resolved_clone_timeout()
+
+
+def _still_busy(waited: float) -> str:
+    return (
+        "another git operation on this repository was still running after "
+        f"{waited:g} seconds"
+    )
 
 
 def _fetch_cause(exc: BaseException) -> str:
@@ -447,23 +448,21 @@ def _propagation_attention(
 
 
 class RepoCheckoutUnavailable(FileNotFoundError):
-    """A registered repo has no checkout on disk and this run could not create it.
+    """A registered repo has no checkout of its URL and branch on disk and this run
+    could not make one.
 
-    ``cause`` is one line for the operator (the clone error, or why no clone
-    was attempted). ``busy``: another worker holds the repo's git lock (a
-    clone is running right now) - nothing is wrong, the repo is simply not
-    indexed this run. ``index_profile`` reports it without a traceback: a
-    WARNING line, ``repos.lifecycle_attention`` and the run summary's
-    ``unavailable_repos`` (CLI exit 3); a busy repo only gets an INFO line.
+    ``cause`` is one line for the operator (the clone error, why no clone was
+    attempted, or a git operation that outlasted the wait). ``index_profile``
+    reports it without a traceback: a WARNING line, ``repos.lifecycle_attention``
+    and the run summary's ``unavailable_repos`` (CLI exit 3).
     """
 
-    def __init__(self, repo: dict, cause: str, *, busy: bool = False) -> None:
+    def __init__(self, repo: dict, cause: str) -> None:
         self.repo_id = repo.get("id")
         self.url = repo.get("url", repo.get("local_path"))
         self.local_path = repo.get("local_path")
         self.cause = cause
-        self.busy = busy
-        super().__init__(f"local_path does not exist: {self.local_path!r}; {cause}")
+        super().__init__(f"no checkout to index at {self.local_path!r}: {cause}")
 
 
 def _ensure_repo_checkout(
@@ -476,35 +475,33 @@ def _ensure_repo_checkout(
     through the cloner's own core (``clone_ops.ensure_checkout``: same
     per-repo advisory lock on the run's connection plus the clone-directory
     lock, same SSH key handling and pinned host keys, same ``clone_status``
-    lifecycle). On success ``repo['local_path']`` is the new checkout and the
+    lifecycle). On success *repo* carries the row it was cloned for and the
     run indexes it. ``unavailable``: never cloned by the run - a missing mount
     must not be silently replaced by fresh clones.
 
+    A clone another worker is making is waited for
+    (:func:`_git_lock_wait_seconds`) and then indexed.
+
     Raises :class:`RepoCheckoutUnavailable` when there is no checkout after
-    this: it is ``unavailable``, the clone failed, another worker holds a lock
-    (``busy``), or no clone was attempted (``--no-fetch`` keeps the run
-    offline; no database connection to lock and record on).
+    this: it is ``unavailable``, the clone failed or was refused, a lock was
+    still held after the wait, or no clone was attempted (``--no-fetch`` keeps
+    the run offline; no database connection to lock and record on).
     """
     from src import clone_ops
     from src.indexer import pipeline as _pipeline
 
     local_path = repo.get("local_path") or ""
     status = repo.get("clone_status") or "manual"
-    state = clone_ops.checkout_state(local_path, status)
-    if state == clone_ops.CHECKOUT_PRESENT:
-        foreign = clone_ops.foreign_clone_origin(local_path, repo.get("url") or "")
-        if foreign:
-            # This repo would index the other origin's code.
-            raise RepoCheckoutUnavailable(
-                repo,
-                f"the clone directory {local_path} holds a clone of {foreign}, not "
-                f"{repo.get('url')}; remove the stale directory, or register one of "
-                "two repos of the same name under another profile",
-            )
+    state = clone_ops.checkout_state(repo)
+    if state == clone_ops.CHECKOUT_PRESENT and not (
+        pg_conn is not None
+        and clone_ops.is_managed_clone_dir(local_path)
+        and clone_ops.recorded_by_another(repo, local_path)
+    ):
         return
     where = local_path or "(no local_path)"
     if state == clone_ops.CHECKOUT_UNAVAILABLE:
-        if status not in clone_ops.CLONE_RETRY_STATUSES:
+        if not local_path or clone_ops.is_managed_clone_dir(local_path):
             raise RepoCheckoutUnavailable(
                 repo,
                 f"no checkout at {where} although clone_status is {status!r}; not "
@@ -518,36 +515,52 @@ def _ensure_repo_checkout(
         )
     if not refresh:
         raise RepoCheckoutUnavailable(
-            repo, f"no checkout at {where}; clone not attempted (--no-fetch)",
+            repo, f"no checkout of its URL at {where}; clone not attempted (--no-fetch)",
         )
     if pg_conn is None or not profile_name:
         raise RepoCheckoutUnavailable(
             repo, f"no checkout at {where}; clone not attempted (no database connection)",
         )
     _logger.info(
-        "Repo %s: no checkout at %s (clone_status %s) - cloning it now",
+        "Repo %s: no checkout of it at %s (clone_status %s) - cloning it now",
         repo.get("url"), where, status,
     )
+    wait = _git_lock_wait_seconds()
     outcome = clone_ops.ensure_checkout(
         repo, profile_name=profile_name,
-        lock=lambda repo_id: _pipeline._repo_git_lock(pg_conn, repo_id),
-        dir_lock=lambda target: _pipeline._checkout_dir_lock(pg_conn, target),
+        lock=lambda repo_id: _pipeline._repo_git_lock(pg_conn, repo_id, wait_seconds=wait),
+        dir_lock=lambda target: _pipeline._checkout_dir_lock(
+            pg_conn, target, wait_seconds=wait,
+        ),
+        fetch_present=False,
     )
     if outcome.outcome == clone_ops.OUTCOME_BUSY:
-        raise RepoCheckoutUnavailable(
-            repo, "another git operation holds the repo lock (a clone is running)",
-            busy=True,
-        )
+        raise RepoCheckoutUnavailable(repo, _still_busy(wait))
     if not outcome.ok:
         raise RepoCheckoutUnavailable(repo, f"clone failed: {outcome.error}")
+    # The row as it was read under the lock: it may have been edited since the
+    # run listed its repositories.
+    repo.update({k: outcome.repo[k] for k in ("url", "branch", "ssh_key_id")})
     repo["local_path"] = str(outcome.target_dir)
-    repo["clone_status"] = "cloned"
+    repo["clone_status"] = clone_ops.STATUS_CLONED
     _logger.info(
         "Repo %s: checkout ready at %s (%s; clone_status %s -> cloned)",
         repo.get("url"), outcome.target_dir, outcome.outcome, status,
     )
 
 
+def _refuse_another_branch(repo: dict, *, refresh: bool, fetch_failure: str | None) -> None:
+    """The registered branch was edited and the checkout still holds the previous
+    one: raise :class:`RepoCheckoutUnavailable` instead of indexing its code as
+    the registered branch. A fetch that succeeded has switched it."""
+    from src.clone_ops import other_branch_on_disk
+
+    on_disk = other_branch_on_disk(repo)
+    if on_disk is not None:
+        why = f"the fetch failed: {fetch_failure}" if refresh else "not fetched (--no-fetch)"
+        raise RepoCheckoutUnavailable(
+            repo, f"the checkout holds branch {on_disk!r}, not {repo.get('branch')!r}; {why}",
+        )
 
 
 _EMPTY_COUNTERS = {
@@ -2393,7 +2406,8 @@ def _index_repo(
     lifts a held total wipe and also retires the drops git cannot prove gone
     (it does not change the entity prune). A repo without a checkout is
     cloned first when its clone never succeeded (``_ensure_repo_checkout``),
-    else :class:`RepoCheckoutUnavailable` is raised.
+    else :class:`RepoCheckoutUnavailable` is raised, as it is when another
+    git operation on the repo outlasts the wait for it.
 
     refresh (nightly-fetch): when True (default), do a ``git fetch`` +
         ``reset --hard origin/<branch>`` on the local clone BEFORE the incremental
@@ -2452,6 +2466,7 @@ def _index_repo(
     # FAIL-SAFE inside refresh_before_scan: a fetch error is logged and we index
     # whatever is on disk. Gated by `refresh` (CLI --no-fetch turns it off).
     fetch_failure = refresh_before_scan(repo, pg_conn) if refresh else None
+    _refuse_another_branch(repo, refresh=refresh, fetch_failure=fetch_failure)
     fetch_line: str | None = None
     fetch_persistent = False
     if fetch_failure:
@@ -2825,7 +2840,9 @@ def _index_repo(
     # retries the same diff (or full reindex). So does a propagation that could
     # not be recorded (it is repeated with the diff).
     if current_head and pg_conn is not None and propagation_recorded:
-        _pipeline.repo_store().update_repo_head_sha(repo["id"], current_head)
+        _pipeline.repo_store().update_repo_head_sha(
+            repo["id"], current_head, url=repo.get("url"), branch=repo.get("branch"),
+        )
     # =====================================================================
 
     if lifecycle_counters is not None:

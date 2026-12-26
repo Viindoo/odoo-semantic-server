@@ -4,6 +4,7 @@
 import { useState, useCallback } from 'react';
 import { submitJson } from '../../../lib/apiClient';
 import { flash } from '../../../lib/flash';
+import Time from '../../../components/Time';
 import type { SettingDef } from '../../../lib/settings-types';
 
 // ─── Restart badge ───────────────────────────────────────────────────────────
@@ -359,7 +360,7 @@ function HistoryDrawer({
               <div key={entry.id} className="mb-3 rounded-xl border border-gray-100 bg-gray-50 p-3 text-xs">
                 <div className="flex items-center justify-between mb-1">
                   <span className="text-gray-500">
-                    {entry.changed_at ? entry.changed_at.slice(0, 19).replace('T', ' ') : 'unknown'}
+                    {entry.changed_at ? <Time iso={entry.changed_at} precision="second" /> : 'unknown'}
                   </span>
                   {entry.changed_by && (
                     <span className="bg-violet-100 text-violet-700 rounded-full px-2 py-0.5 text-xs font-medium">

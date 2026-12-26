@@ -9,6 +9,8 @@
  * finished job is history (Operations -> Jobs), never a repository's state.
  */
 
+import { parseInstant } from './time';
+
 /** The run indexing a repository's profile now (GET /api/repos/profiles). */
 export interface IndexRun {
   /** null: started outside the Web UI, or an all-profiles job hidden from a non-admin. */
@@ -87,10 +89,28 @@ export function repoIndexState(repo: RepoIndexFields): RepoIndexState {
   };
 }
 
+/**
+ * Every status a job can have (job_registry._VALID_STATUSES), and how each page
+ * shows it. `attention`: the run finished and its index is written, but an
+ * operator has to look at what error_msg says.
+ */
+const JOB_STATUS = {
+  queued: { text: 'queued', index: 'Queued', look: 'bg-yellow-100 text-yellow-700' },
+  running: { text: 'running', index: 'Indexing…', look: 'bg-viindoo-info/10 text-viindoo-info' },
+  done: { text: 'done', index: 'Indexed', look: 'bg-green-100 text-green-700' },
+  attention: {
+    text: 'needs attention', index: 'Indexed, needs attention', look: 'bg-amber-100 text-amber-800',
+  },
+  error: { text: 'error', index: 'Index failed', look: 'bg-red-100 text-red-700' },
+} as const;
+
+export const JOB_STATUSES = Object.keys(JOB_STATUS) as (keyof typeof JOB_STATUS)[];
+
 /** One row of GET /api/jobs. */
 export interface JobRow {
   id: number;
   profile_name: string;
+  /** One of JOB_STATUSES. */
   status: string;
   pid?: number | null;
   created_at: string | null;
@@ -107,6 +127,14 @@ export function jobWhat(label: string): string {
   return `Index profile ${label}`;
 }
 
+/** How a job's status is shown: `text` in a list of jobs, `index` as the outcome
+ * of an index run, `look` the badge's classes. One this build does not know is
+ * shown as it is, never as another one. */
+export function jobStatusView(status: string): { text: string; index: string; look: string } {
+  return JOB_STATUS[status as keyof typeof JOB_STATUS]
+    ?? { text: status, index: status, look: 'bg-gray-100 text-gray-600' };
+}
+
 export function isJobLive(status: string | null | undefined): boolean {
   return status === 'queued' || status === 'running';
 }
@@ -115,9 +143,8 @@ export function isJobLive(status: string | null | undefined): boolean {
 export function jobDuration(
   start: string | null, end: string | null, now: Date = new Date(),
 ): string {
-  if (!start) return '';
-  const from = new Date(start).getTime();
-  const to = end ? new Date(end).getTime() : now.getTime();
+  const from = parseInstant(start);
+  const to = end ? parseInstant(end) : now.getTime();
   if (Number.isNaN(from) || Number.isNaN(to) || to < from) return '';
   const total = Math.floor((to - from) / 1000);
   const h = Math.floor(total / 3600);
@@ -138,14 +165,4 @@ export function lastLogLine(tail: string | null | undefined): string | null {
   if (!tail) return null;
   const lines = tail.split('\n').map((l) => l.trimEnd()).filter((l) => l.length > 0);
   return lines.length > 0 ? lines[lines.length - 1].replace(LOG_PREFIX, '') : null;
-}
-
-/** "YYYY-MM-DD HH:mm" in the viewer's time zone, or "-" when unknown. */
-export function formatTimestamp(iso: string | null | undefined): string {
-  if (!iso) return '-';
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return '-';
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ` +
-    `${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }

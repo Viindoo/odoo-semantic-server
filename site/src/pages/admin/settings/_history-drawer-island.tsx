@@ -4,6 +4,7 @@
 import { useState, useEffect } from 'react';
 import { submitJson } from '../../../lib/apiClient';
 import { flash } from '../../../lib/flash';
+import Time from '../../../components/Time';
 
 interface HistoryEntry {
   id: number;
@@ -136,10 +137,7 @@ export default function HistoryDrawerIsland({ settingKey, triggerSelector }: Pro
               <div className="flex items-center justify-between mb-1.5">
                 <span className="text-gray-500">
                   {entry.changed_at
-                    ? new Date(entry.changed_at).toLocaleString('en-GB', {
-                        dateStyle: 'short',
-                        timeStyle: 'medium',
-                      })
+                    ? <Time iso={entry.changed_at} precision="second" />
                     : 'unknown time'}
                 </span>
                 {entry.changed_by !== null && (

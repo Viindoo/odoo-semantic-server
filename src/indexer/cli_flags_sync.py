@@ -52,6 +52,7 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
+from src.git_utils import checked_out_branch
 from src.indexer.models import CLIFlagInfo
 from src.indexer.parser_cli import _parse_options_calls, _pkg_prefix
 
@@ -219,7 +220,7 @@ def read_provenance(checkout: Path, major: int, *, today: date | None = None) ->
     rel = cfg.relative_to(checkout).as_posix()
     try:
         commit = _git(checkout, "rev-parse", "HEAD")
-        branch = _git(checkout, "rev-parse", "--abbrev-ref", "HEAD")
+        branch = checked_out_branch(checkout)
         repo = _git(checkout, "remote", "get-url", "origin")
         dirty = _git(checkout, "status", "--porcelain", "--", rel)
     except (subprocess.CalledProcessError, OSError) as exc:

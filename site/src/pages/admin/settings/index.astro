@@ -3,6 +3,7 @@
 // Admin Settings landing page — 6 category cards + last-5-changes panel (WI-10)
 import AdminLayout from '../../../layouts/AdminLayout.astro';
 import { FASTAPI_BASE } from '../../../lib/fastapi';
+import { parseInstant } from '../../../lib/time';
 
 const cookieHeader = Astro.request.headers.get('cookie') ?? '';
 
@@ -55,7 +56,7 @@ for (const s of allSettings) {
 
 function relativeTime(iso: string | null): string {
   if (!iso) return '';
-  const diffMs = Date.now() - new Date(iso).getTime();
+  const diffMs = Date.now() - parseInstant(iso);
   const diffMin = Math.floor(diffMs / 60000);
   if (diffMin < 1) return 'just now';
   if (diffMin < 60) return `${diffMin}m ago`;

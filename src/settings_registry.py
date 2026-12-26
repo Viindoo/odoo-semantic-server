@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""SETTINGS_CATALOGUE — 29 admin-tunable settings.
+"""SETTINGS_CATALOGUE - 30 admin-tunable settings.
 
 15 original Tier-1 entries (ADR-0042) + 1 auth entry (ADR-0043: auth.mfa_freshness_seconds)
 + 11 billing.* entries added in M10B P1 (ADR-0039) + 1 support.* entry (helpdesk URL, PR #223)
-+ 1 analytics.* entry (GA4 measurement ID, PR #225).
++ 1 analytics.* entry (GA4 measurement ID, PR #225)
++ 1 indexer.* entry (the git hosts OSM clones from, ADR-0035 D7).
 
 Each entry registers default + validation + metadata. Bootstrap inserts missing
 rows on process start (idempotent ON CONFLICT DO NOTHING). The webui (owner)
@@ -14,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -116,7 +118,19 @@ SETTINGS_CATALOGUE: list[SettingDef] = [
     # indexer category
     SettingDef("indexer.git_clone_timeout_seconds", "indexer", "duration_seconds", 3600,
                {"min": 600, "max": 14400},
-               description="Git clone subprocess timeout."),
+               description=(
+                   "Longest one git clone or fetch may run, and how long an index run"
+                   " waits for another git operation on the same repository."
+               )),
+    SettingDef("indexer.git_allowed_hosts", "indexer", "list_str",
+               ["github.com", "gitlab.com", "bitbucket.org"],
+               {"item_regex": r"(?i)[a-z0-9]([a-z0-9.-]*[a-z0-9])?|[0-9a-f:.]+"},
+               description=(
+                   "Hosts OSM clones and fetches repositories from, one host name each"
+                   " (no scheme, port or path). A URL on another host is refused when it"
+                   " is registered and never fetched. SSH also needs the host's key"
+                   " pinned in src/git_utils.py. localhost also allows file:// URLs."
+               )),
 
     # mcp category
     SettingDef("mcp.resource_cache_ttl_seconds", "mcp", "duration_seconds", 300,
@@ -292,6 +306,10 @@ def validate_setting_value(sdef: SettingDef, value: object) -> None:
     ):
         raise SettingValidationError(f"Expected list[str] for {sdef.key}")
     v = sdef.validation or {}
+    if "item_regex" in v:
+        for item in value:
+            if not re.fullmatch(v["item_regex"], item):
+                raise SettingValidationError(f"{sdef.key}: {item!r} is not a valid entry")
     if "min" in v and value < v["min"]:
         raise SettingValidationError(f"{sdef.key} below min {v['min']}")
     if "max" in v and value > v["max"]:

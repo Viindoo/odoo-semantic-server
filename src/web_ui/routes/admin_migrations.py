@@ -2,6 +2,7 @@
 # src/web_ui/routes/admin_migrations.py
 """Admin migrations read-only display (M9 W-UO §3.8)."""
 import logging
+from datetime import UTC
 
 from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
@@ -19,7 +20,8 @@ router = APIRouter(prefix="/api/admin", tags=["admin"])
 async def list_migrations(request: Request, _: int = Depends(require_admin)):
     """List applied yoyo migrations from _yoyo_migration table.
 
-    Returns list of dicts with: id (migration_id), applied_at (applied_at_utc).
+    Returns list of dicts with: id (migration_id), applied_at (applied_at_utc,
+    sent with its UTC offset: yoyo stores naive UTC).
     The yoyo backend uses _yoyo_migration (singular) — the default
     `migration_table` parameter of `yoyo.connections.get_backend` (yoyo 9.x).
     The class-level attribute `DatabaseBackend.migration_table = '_yoyo_migrations'`
@@ -61,7 +63,7 @@ async def list_migrations(request: Request, _: int = Depends(require_admin)):
     return JSONResponse(_json_safe({
         "ok": True,
         "migrations": [
-            {"id": r[0], "applied_at": r[1]}
+            {"id": r[0], "applied_at": r[1].replace(tzinfo=UTC) if r[1] else None}
             for r in rows
         ],
         "count": len(rows),

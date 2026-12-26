@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SubscriptionsTable.astro — renders the admin entitlements table (M10B P1)
 // Columns: plan, buyer_email, seats, external_ref, status badge, created_at, actions.
+import LocalTime from './LocalTime.astro';
 
 export interface SubscriptionRow {
   id: number;
@@ -20,11 +21,6 @@ export interface Props {
 }
 
 const { subscriptions } = Astro.props;
-
-function fmtDate(ts: string | null | undefined): string {
-  if (!ts) return '—';
-  return ts.slice(0, 16).replace('T', ' ');
-}
 
 // Status badge colour mapping — mirrors subscription status enum (ADR-0039).
 function statusClass(status: string): string {
@@ -112,7 +108,7 @@ function statusClass(status: string): string {
 
               <!-- Created at -->
               <td class="px-4 py-3 text-gray-400 text-xs">
-                {fmtDate(sub.created_at)}
+                <LocalTime iso={sub.created_at} />
               </td>
 
               <!-- Actions -->

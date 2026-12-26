@@ -4,13 +4,15 @@
 Lifecycle (per ADR-0008 D6), implemented once in ``src.clone_ops.ensure_checkout``
 (the nightly indexer retries a failed first clone through the same function,
 issue #383 item 2):
-    lock -> set_clone_status('pending') -> clone_repo/refresh_repo -> set_clone_status('cloned')
+    lock -> set_clone_status('pending') -> clone_repo -> set_clone_status('cloned')
                                           (on failure -> set_clone_status('error', msg))
 
 Mutating git ops run under a per-repo Postgres advisory lock (ADR-0035 D2) so
-concurrent jobs for the same repo serialize. If the target is already a clone,
-the job refreshes it in place via fetch + reset --hard (ADR-0035 D4) rather
-than erroring on a non-empty dir.
+concurrent jobs for the same repo serialize. A row that already has a finished
+clone of its URL is refreshed in place via fetch + reset --hard (ADR-0035 D4);
+its row stays as it is even when that fails. Anything else in the clone
+directory is replaced by the finished clone, unless another row records it
+(ADR-0008 D6).
 
 Invoked as: python -m src.cloner --repo-id <id>
 The repo row must already exist with ssh_key_id (or NULL for HTTPS) populated.
@@ -19,13 +21,15 @@ git_utils.default_clone_dir; on success writes target_dir to repos.local_path.
 
 SSH host-key policy (ADR-0035 D3): clone_repo uses pre-pinned known_hosts for
 common forges (GitHub/GitLab/Bitbucket) + StrictHostKeyChecking=yes.  Unknown
-hosts are rejected — add their key to PINNED_KNOWN_HOSTS in git_utils.py.
+hosts are rejected - add their key to PINNED_KNOWN_HOSTS in git_utils.py and
+their name to the setting indexer.git_allowed_hosts (ADR-0035 D7).
 
 Exit code:
     0 = success (cloned)
-    1 = failure (clone_status='error', error_msg captured), or another worker
-        holds the repo lock (nothing written; the holder records its outcome)
-    2 = misconfiguration (repo not found, ssh key missing, etc.)
+    1 = failure (the reason is in clone_error_msg when there is no checkout, and
+        in the clone log), or another worker holds the repo lock (nothing
+        written; the holder records its outcome)
+    2 = misconfiguration (repo not found, ssh key missing, host not allowed, etc.)
 """
 import argparse
 import logging

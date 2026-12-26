@@ -6,6 +6,7 @@
 import { useState, useCallback } from 'react';
 import { submitJson } from '../../../lib/apiClient';
 import { flash } from '../../../lib/flash';
+import Time from '../../../components/Time';
 import type { TenantSettingDef } from '../../../lib/settings-types';
 
 interface Props {
@@ -304,7 +305,7 @@ function TenantHistoryDrawer({
                   <div className="flex items-center justify-between mb-1">
                     <span className="text-gray-500">
                       {entry.changed_at
-                        ? entry.changed_at.slice(0, 19).replace('T', ' ')
+                        ? <Time iso={entry.changed_at} precision="second" />
                         : 'unknown'}
                     </span>
                     {entry.changed_by && (
@@ -628,7 +629,7 @@ export default function TenantSettingsIsland({ tenantId, initialSettings }: Prop
                     )}
                     {s.updated_at && (
                       <span className="text-xs text-gray-400 ml-auto">
-                        last changed {s.updated_at.slice(0, 10)}
+                        last changed <Time iso={s.updated_at} precision="day" />
                       </span>
                     )}
                   </div>

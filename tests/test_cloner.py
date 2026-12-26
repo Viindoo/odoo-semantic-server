@@ -2,7 +2,7 @@
 """Lifecycle tests for src.cloner background clone job.
 
 Tests are pure-unit (no Docker required): DB calls are mocked via patch.
-The six tests cover:
+The tests cover, among others:
     1. Unknown repo → exit code 2
     2. HTTPS clone success → status 'cloned', local_path written, exit 0
     3. Clone failure → status 'error', error_msg set, exit 1
@@ -14,6 +14,7 @@ import subprocess
 from unittest.mock import MagicMock, patch
 
 from src.cloner.__main__ import main
+from src.git_utils import default_clone_dir
 
 # ---------------------------------------------------------------------------
 # Shared helpers
@@ -79,6 +80,11 @@ def _existing_clone(path):
     subprocess.run([*git, "commit", "-qm", "init"], check=True)
 
 
+def _cloned(_url, _branch, target_dir, **_kwargs):
+    """git_utils.clone_repo when git succeeds: the directory is there."""
+    target_dir.mkdir(parents=True)
+
+
 def _make_auth_store(**kwargs):
     store = MagicMock()
     for attr, val in kwargs.items():
@@ -123,7 +129,7 @@ def test_main_https_clone_success(tmp_path):
         patch("src.cloner.__main__._repo_clone_lock"),
         patch("src.cloner.__main__._clone_dir_lock"),
         patch("src.db.pg.repo_store", return_value=repo_s),
-        patch("src.clone_ops.clone_repo") as fake_clone,
+        patch("src.clone_ops.clone_repo", side_effect=_cloned) as fake_clone,
         patch("src.clone_ops.default_clone_dir", return_value=tmp_path / "cloned"),
     ):
         rc = main(["--repo-id", "1"])
@@ -216,7 +222,7 @@ def test_main_ssh_url_with_key_decrypts_and_clones(tmp_path):
             "src.ssh_key_resolve.decrypt_private_key",
             return_value=b"fake-pem",
         ) as fake_decrypt,
-        patch("src.clone_ops.clone_repo") as fake_clone,
+        patch("src.clone_ops.clone_repo", side_effect=_cloned) as fake_clone,
     ):
         rc = main(["--repo-id", "2"])
 
@@ -281,7 +287,7 @@ def test_main_lifecycle_status_transitions(tmp_path):
         patch("src.cloner.__main__._repo_clone_lock"),
         patch("src.cloner.__main__._clone_dir_lock"),
         patch("src.db.pg.repo_store", return_value=repo_s),
-        patch("src.clone_ops.clone_repo"),
+        patch("src.clone_ops.clone_repo", side_effect=_cloned),
         patch("src.clone_ops.default_clone_dir", return_value=tmp_path / "cloned"),
     ):
         rc = main(["--repo-id", "1"])
@@ -305,7 +311,7 @@ _FILE_REPO = {
 }
 
 
-def test_file_url_does_not_require_ssh_key(tmp_path):
+def test_file_url_does_not_require_ssh_key(tmp_path, allow_git_hosts):
     """file:// URL with ssh_key_id=NULL must not exit 2 (SSH-key-missing gate).
 
     The cloner will attempt git clone on the file:// path; that may fail because
@@ -313,6 +319,7 @@ def test_file_url_does_not_require_ssh_key(tmp_path):
     returns exit 2) must NOT be triggered.  We mock clone_repo to raise an
     exception (simulating a missing git repo) so exit code is 1, not 2.
     """
+    allow_git_hosts("localhost")
     statuses: list[str] = []
 
     def fake_set_status(rid, status, error_msg=None):
@@ -354,7 +361,7 @@ def test_main_clone_runs_under_repo_lock(tmp_path):
         patch("src.cloner.__main__._repo_clone_lock") as fake_lock,
         patch("src.cloner.__main__._clone_dir_lock"),
         patch("src.db.pg.repo_store", return_value=repo_s),
-        patch("src.clone_ops.clone_repo"),
+        patch("src.clone_ops.clone_repo", side_effect=_cloned),
         patch("src.clone_ops.default_clone_dir", return_value=tmp_path / "cloned"),
     ):
         rc = main(["--repo-id", "1"])
@@ -367,25 +374,26 @@ def test_main_clone_runs_under_repo_lock(tmp_path):
 # 9. Re-clone of an already-cloned repo refreshes in place (ADR-0035 D4)
 # ---------------------------------------------------------------------------
 
-def test_main_refreshes_when_target_already_cloned(tmp_path):
-    """If target_dir already contains a .git, the job refreshes (fetch + reset)
-    instead of calling clone_repo (which would FileExistsError on a non-empty dir)."""
-    cloned = tmp_path / "cloned"
+def test_main_refreshes_when_target_already_cloned(tmp_path, monkeypatch):
+    """A row whose clone finished is refreshed (fetch + reset), not cloned anew."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    cloned = default_clone_dir(_HTTPS_REPO["profile_name"], _HTTPS_REPO["url"])
     _existing_clone(cloned)
 
-    repo_s = _make_repo_store(get_repo_by_id=dict(_HTTPS_REPO))
+    repo_s = _make_repo_store(get_repo_by_id={
+        **_HTTPS_REPO, "local_path": str(cloned), "clone_status": "cloned"})
 
     with (
         patch("src.cloner.__main__._init_pg"),
         patch("src.cloner.__main__._repo_clone_lock"),
         patch("src.cloner.__main__._clone_dir_lock"),
         patch("src.db.pg.repo_store", return_value=repo_s),
-        patch("src.clone_ops.clone_repo") as fake_clone,
+        patch("src.clone_ops.clone_repo", side_effect=_cloned) as fake_clone,
         patch("src.clone_ops.refresh_repo") as fake_refresh,
-        patch("src.clone_ops.default_clone_dir", return_value=cloned),
     ):
         rc = main(["--repo-id", "1"])
 
     assert rc == 0
     fake_refresh.assert_called_once()
+    assert fake_refresh.call_args.args == (cloned, "17.0")
     fake_clone.assert_not_called()

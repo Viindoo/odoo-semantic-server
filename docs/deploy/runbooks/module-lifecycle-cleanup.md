@@ -88,10 +88,10 @@ tracks its manifest at HEAD), whatever the count, with no approval; one whose ma
 checkout still has in its HEAD tree is kept and listed by `lifecycle-audit` (`orphan_modules`
 with `kept_because`).
 
-**0c. Registered repos without a checkout (blocks steps 4, 6 and 7).** A registered repo whose
-`local_path` is not a directory is cloned by the index run itself when its clone never succeeded
-(`clone_status` `manual` / `pending` / `error`, issue #383 item 2: same lock, SSH key and pinned
-host keys as the cloner). If that clone fails (branch missing on the remote, wrong key) - or the
+**0c. Registered repos without a checkout (blocks steps 4, 6 and 7).** A registered repo without
+a clone of its URL (`checkout` = `missing` in the repository listing: never cloned, or its URL was
+edited) is cloned by the index run itself (issue #383 item 2: same lock, SSH key and
+pinned host keys as the cloner). If that clone fails (branch missing on the remote, wrong key) - or the
 row says `cloned` but the directory is gone (never re-cloned automatically) - the run logs one
 WARNING line, lists it under `unavailable_repos`, writes `lifecycle_attention` and exits **3**
 (no traceback). The run still indexes and reconciles every other repo, but that repo never
